@@ -204,7 +204,7 @@ class EngineV2Tests(unittest.TestCase):
     def test_historical_configs_start_with_real_engine(self):
         for name, migration in [('test_v2_old_fork.conf', False), ('test_v2_upstream.conf', True)]:
             with self.subTest(fixture=name), tempfile.TemporaryDirectory() as temp, Upstream() as upstream:
-                data = parse_uci((HERE / name).read_text())
+                data = parse_uci((HERE / name).read_text(encoding='utf-8'))
                 if migration:
                     data = invoke('migrate', data)['sections']
                 for section in data:

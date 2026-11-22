@@ -2,11 +2,11 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-mosdns
 PKG_VERSION:=1.7.14
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 
 LUCI_TITLE:=LuCI Support for mosdns
 LUCI_PKGARCH:=all
-LUCI_DEPENDS:=+mosdns +uclient-fetch +v2ray-geoip +v2ray-geosite +geo2txt +ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus
+LUCI_DEPENDS:=+mosdns +bind-dig +flock +coreutils-timeout +uclient-fetch +v2ray-geoip +v2ray-geosite +geo2txt +ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus
 
 PKG_MAINTAINER:=sbwml <admin@cooluc.com>
 

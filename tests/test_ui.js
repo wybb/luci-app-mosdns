@@ -45,7 +45,7 @@ function MapMock(config,title,description){this.config=config;this.title=title;t
 MapMock.prototype.section=function(type,name){let s=new Section(type,name);this.sections.push(s);return s;};
 MapMock.prototype.render=function(){return Promise.resolve(this);};
 const schemaForm={Map:MapMock, NamedSection:'NamedSection',GridSection:'GridSection',Value:'Value',ListValue:'ListValue',Flag:'Flag',DummyValue:'DummyValue',Button:'Button',DynamicList:'DynamicList',TextValue:'TextValue'};
-const v2Mock={render:m=>m,strategy:o=>o,groups:(o,idsOnly)=>{o.idsOnly=idsOnly;return o;},content:(s,key)=>s.option('TextValue',key)};
+const v2Mock={transactionalEditor:()=>{},render:m=>m,strategy:o=>o,groups:(o,idsOnly)=>{o.idsOnly=idsOnly;return o;},content:(s,key)=>s.option('TextValue',key)};
 function loadView(name){return vm.runInNewContext('(function(){'+fs.readFileSync(root+'view/mosdns/'+name+'.js','utf8')+'})()', {view:{extend:x=>x},form:schemaForm,uci,rpc,fs:{},ui:{showModal:(title,content)=>{modal={title,content};},hideModal:()=>{},createHandlerFn:(context,handler)=>handler.bind(context)},v2:v2Mock,L:{hasSystemFeature:()=>true},E:(tag,attrs,text)=>({tag,attrs,text}),_:s=>s});}
 const basic=loadView('basic_v2').render([null,{}]);
 const options=basic.sections[0].options;
@@ -77,15 +77,23 @@ for(const field of ['minimal_ttl','maximum_ttl','enable_ecs_remote','remote_ecs_
  assert.equal(options.find(o=>o.option===field).type,'DummyValue');
  assert.equal(options.find(o=>o.option===field).description,'Retained from older settings; inactive.');
 }
-const groups=loadView('dns_groups_v2').render();const groupSection=groups.sections[1];assert.equal(groupSection.anonymous,false);assert.equal(groupSection.addremove,true);
+const groups=loadView('dns_groups_v2').render([null,{servers:['192.0.2.53','2001:db8::53'],fallback:false}]);const groupSection=groups.sections[1];assert.equal(groupSection.anonymous,true);assert.equal(groupSection.addremove,true);
 assert.equal(groupSection.sectiontitle('dns_main'),'Main');assert.equal(groupSection.sectiontitle('dns_missing'),'Unnamed group');
 assert.equal(groupSection.options.find(o=>o.option==='name').modalonly,true);
 assert.equal(groupSection.options.find(o=>o.option==='name').rmempty,false);
 assert(!groupSection.options.some(o=>o.option==='.name'||o.option==='_id'));
-assert(!Object.hasOwn(groupSection,'handleAdd'));assert(!Object.hasOwn(groupSection,'renderSectionAdd'));assert(!Object.hasOwn(groupSection,'cfgsections'));
+assert(Object.hasOwn(groupSection,'handleAdd'));assert(!Object.hasOwn(groupSection,'renderSectionAdd'));assert(!Object.hasOwn(groupSection,'cfgsections'));
 const originalId=groupRows[0]['.name'];groupRows[0].name='Renamed group';assert.equal(groupSection.sectiontitle(originalId),'Renamed group');assert.equal(groupRows[0]['.name'],originalId);assert.equal(groupRows[0]['.anonymous'],false);groupRows[0].name='Main';
 const groupColumns=[groupSection.sectiontitle(originalId),...groupSection.options.filter(o=>!o.modalonly).map(o=>o.option)];
 assert.deepEqual(groupColumns,['Main','use_default_dns','dns']);assert(!groupColumns.includes(originalId));
+const dnsEditor=groupSection.options.find(o=>o.option==='dns');
+const dnsPreview=groupSection.options.find(o=>o.option==='_interface_dns');
+assert.equal(dnsEditor.retain,true);assert.deepEqual(dnsEditor.dependencies,[['use_default_dns','0']]);
+assert.equal(dnsPreview.type,'DummyValue');assert.equal(dnsPreview.default,'192.0.2.53 2001:db8::53');
+assert.deepEqual(dnsPreview.dependencies,[['use_default_dns','1']]);
+groupRows[0].use_default_dns='1';
+assert.equal(dnsEditor.textvalue(originalId).text[0],dnsPreview.default);
+delete groupRows[0].use_default_dns;
 assert.equal(groups.sections[0].options.find(o=>o.option==='_default_group').idsOnly,undefined);
 assert.equal(groups.description,'Manage upstream DNS servers for routing rules.');
 assert.equal(groups.sections[0].options.find(o=>o.option==='_default_group').description,'Used when no routing rule returns an answer.');
@@ -129,7 +137,7 @@ for(const match of css.matchAll(/([^{}]+)\{/g)) {
 assert(/\.mosdns-v2 \.cbi-tblsection\s*\{[^}]*overflow-x:\s*auto/.test(css));
 assert(/\.mosdns-v2 \.cbi-section-create\s*\{[^}]*flex-wrap:\s*wrap/.test(css));
 assert(!/\.querySelector|renderSectionAdd|getPreviousModalMap|renderMoreOptionsModal/.test(fs.readFileSync(root+'mosdns/v2.js','utf8')));
-console.log('PASS: public form schema; name-only table without duplicate/ID columns; native named-group creation; stable IDs; ordered rules/mappings; scoped theme-neutral CSS and mobile overflow; no private save/DOM hooks.');
+console.log('PASS: public form schema; name-only table without duplicate/ID columns; collision-resistant group IDs; stable IDs; ordered rules/mappings; scoped theme-neutral CSS and mobile overflow; no private save/DOM hooks.');
 
 // Retained views must call only RPCs actually granted by the package ACL.
 const acl=JSON.parse(fs.readFileSync(require('path').join(__dirname,'../luci-app-mosdns/root/usr/share/rpcd/acl.d/luci-app-mosdns.json'),'utf8'))['luci-app-mosdns'];

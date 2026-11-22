@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # v2 lifecycle: prepare first, stop completely, invalidate, publish, verify.
 START=75
+STOP=15
 USE_PROCD=1
 PROG=/usr/bin/mosdns
 MOSDNS_SCRIPT=/usr/share/mosdns/mosdns.uc
@@ -9,8 +10,9 @@ V2=/usr/share/mosdns/v2.uc
 RUNDIR=/var/run/mosdns
 GENERATED=/var/etc/mosdns.json
 DUMP_FILE=/etc/mosdns/cache.dump
-EXTRA_COMMANDS="flush_cache"
-EXTRA_HELP="        flush_cache    Safely invalidate memory and persistent cache"
+extra_command "flush_cache" "Safely invalidate memory and persistent cache"
+extra_command "refresh_wan" "Refresh an active WAN DNS configuration"
+extra_command "check_forwarding" "Recover forwarding after an unhealthy exit"
 
 report_status() {
 	mkdir -p "$RUNDIR"
@@ -24,6 +26,13 @@ load_settings() {
 	config_load mosdns
 	config_get enabled config enabled 0
 	config_get CONF config configfile "$GENERATED"
+	local revision
+	config_get revision config custom_revision ''
+	if [ "$CONF" = /etc/mosdns/config_custom.yaml ] && [ -n "$revision" ]; then
+		case "$revision" in yaml-?*) ;; *) return 1;; esac
+		case "${revision#yaml-}" in *[!a-zA-Z0-9]*) return 1;; esac
+		CONF="/etc/mosdns/.$revision/config.yaml"
+	fi
 	config_get listen_port config listen_port 5335
 	config_get listen_port_api config listen_port_api 9091
 	config_get redirect config redirect 0
@@ -31,13 +40,6 @@ load_settings() {
 	config_get geo_auto_update config geo_auto_update 0
 	config_get geo_update_day_time config geo_update_day_time 2
 	config_get geo_update_week_time config geo_update_week_time '*'
-	if [ "${MOSDNS_ROLLBACK:-0}" = 1 ] && [ -n "${MOSDNS_ROLLBACK_CONF:-}" ]; then CONF="$MOSDNS_ROLLBACK_CONF"; fi
-	if [ "${MOSDNS_ROLLBACK:-0}" = 1 ] && [ -s /etc/mosdns/runtime-state.json ]; then
-		listen_port=$(jsonfilter -i /etc/mosdns/runtime-state.json -e '@.port')
-		listen_port_api=$(jsonfilter -i /etc/mosdns/runtime-state.json -e '@.api')
-		redirect=$(jsonfilter -i /etc/mosdns/runtime-state.json -e '@.redirect')
-		local_dns_redirect=$(jsonfilter -i /etc/mosdns/runtime-state.json -e '@.hijack')
-	fi
 	case "$listen_port:$listen_port_api" in *[!0-9:]*) return 1;; esac
 	[ "$listen_port" -ge 1 ] && [ "$listen_port" -le 65535 ] || return 1
 	[ "$listen_port_api" -ge 1 ] && [ "$listen_port_api" -le 65535 ] || return 1
@@ -56,6 +58,7 @@ input_fingerprint() {
 		sha256sum /etc/config/mosdns
 		[ "$CONF" = "$GENERATED" ] || sha256sum "$CONF"
 		if [ "$CONF" = "$GENERATED" ]; then
+			sha256sum "$RUNDIR/candidate.json"
 			while IFS= read -r file; do
 				case "$file" in /var/mosdns/*) sha256sum "$RUNDIR/geodata.next/${file#/var/mosdns/}";; *) sha256sum "$file";; esac
 			done < "$RUNDIR/manifest"
@@ -68,8 +71,9 @@ input_fingerprint() {
 prepare_config() {
 	mkdir -p "$RUNDIR" /var/etc /etc/mosdns /var/log || return 1
 	"$V2" migrate || return 1
+	config_revision="$(sha256sum /etc/config/mosdns)" || return 1
 	load_settings || return 1
-	/usr/share/mosdns/redirect.uc check || return 1
+	[ "$redirect" != 1 ] || /usr/share/mosdns/redirect.uc check || return 1
 	[ "$enabled" = 1 ] || return 0
 	# Export into a private copy: failed validation must not change files watched
 	# by the currently running engine. Existing unrelated files are preserved.
@@ -79,16 +83,25 @@ prepare_config() {
 	MOSDNS_GEODATA_DIR="$RUNDIR/geodata.next" "$MOSDNS_SCRIPT" v2dat_dump || return 1
 	if [ "$CONF" = "$GENERATED" ]; then
 		"$MOSDNS_SCRIPT" prepare_adlist || return 1
+		MOSDNS_INTERFACE_DNS="$("$MOSDNS_SCRIPT" default_dns)" || return 1
+		printf '%s\n' "$MOSDNS_INTERFACE_DNS" > "$RUNDIR/interface-dns.next" || return 1
+		export MOSDNS_INTERFACE_DNS
 		umask 077
 		MOSDNS_GEODATA_DIR="$RUNDIR/geodata.next" "$V2" generate > "$RUNDIR/candidate.json" || { rm -f "$RUNDIR/candidate.json"; return 1; }
 		[ -s "$RUNDIR/candidate.json" ] || return 1
 		MOSDNS_GEODATA_DIR="$RUNDIR/geodata.next" "$V2" manifest > "$RUNDIR/manifest" || return 1
 	else
 		# Custom YAML is never rewritten, cleaned up, or interpreted as shell.
+		rm -f "$RUNDIR/interface-dns.next"
 		[ -r "$CONF" ] && [ -s "$CONF" ] || return 1
 		cp "$CONF" "$RUNDIR/candidate-custom.yaml" || return 1
 	fi
 	input_fingerprint > "$RUNDIR/fingerprint.next" || return 1
+	candidate_unchanged
+}
+
+candidate_unchanged() {
+	[ "$config_revision" = "$(sha256sum /etc/config/mosdns)" ]
 }
 
 activate_geodata() {
@@ -148,51 +161,118 @@ wait_ready() {
 
 setcron() {
 	local cron=/etc/crontabs/root
-	mkdir -p /etc/crontabs
-	[ -f "$cron" ] || touch "$cron"
-	sed -i '\|/usr/share/mosdns/mosdns.uc update|d;\|/usr/share/mosdns/mosdns.sh|d' "$cron"
-	case "$geo_update_day_time" in ''|*[!0-9]*) return 1;; esac
-	case "$geo_update_week_time" in '*'|[0-6]) ;; *) return 1;; esac
-	[ "$geo_update_day_time" -le 23 ] || return 1
-	[ "$enabled" != 1 ] || [ "$geo_auto_update" != 1 ] || printf '0 %s * * %s /usr/share/mosdns/mosdns.uc update\n' "$geo_update_day_time" "$geo_update_week_time" >> "$cron"
+	mkdir -p /etc/crontabs || return 1
+	[ -f "$cron" ] || touch "$cron" || return 1
+	sed -i '\|/usr/share/mosdns/mosdns.uc update|d;\|/usr/share/mosdns/mosdns.sh|d;\|/etc/init.d/mosdns check_forwarding|d' "$cron" || return 1
+	if [ "${1:-}" != stop ] && [ "$enabled" = 1 ]; then
+		if [ "$geo_auto_update" = 1 ]; then
+			printf '0 %s * * %s timeout -k 5 540 /usr/share/mosdns/mosdns.uc update\n' "$geo_update_day_time" "$geo_update_week_time" >> "$cron" || return 1
+		fi
+		if [ "$redirect" = 1 ]; then
+			printf '* * * * * /etc/init.d/mosdns check_forwarding\n' >> "$cron" || return 1
+		fi
+	fi
 	/etc/init.d/cron reload >/dev/null 2>&1 || true
 }
 
-redirect_setup() {
-	if [ "$redirect" = 1 ]; then
-		/usr/share/mosdns/redirect.uc apply "$listen_port" || return 1
-	else
-		/usr/share/mosdns/redirect.uc restore || return 1
-	fi
-	/etc/init.d/dnsmasq reload >/dev/null 2>&1 || return 1
-	if command -v nft >/dev/null 2>&1; then
-		nft list table inet mosdns >/dev/null 2>&1 && nft delete table inet mosdns
-		if [ "$local_dns_redirect" = 1 ] && [ -f /sbin/fw4 ]; then
-			nft -f - <<-NFT
-			table inet mosdns {
-			 chain prerouting {
-			  type nat hook prerouting priority -95; policy accept;
-			  meta nfproto { ipv4, ipv6 } meta l4proto { tcp, udp } th dport 53 counter redirect to :$listen_port comment "MosDNS"
-			 }
-			}
-NFT
-		fi
+lock_operation() {
+	mkdir -p "$RUNDIR" || return 1
+	exec 9> "$RUNDIR/operation.lock" || return 1
+	flock -n 9 || { exec 9>&-; return 1; }
+}
+
+unlock_operation() { flock -u 9; exec 9>&-; }
+
+probe_dns() {
+	local port="$1" transport="$2" answer
+	answer="$(dig @127.0.0.1 -p "$port" example.org A "$transport" +time=2 +tries=1 +short 2>/dev/null)" || return 1
+	printf '%s\n' "$answer" | grep -Eq '^[0-9]+(\.[0-9]+){3}$'
+}
+
+remove_redirect_table() {
+	if command -v nft >/dev/null 2>&1 && nft list table inet mosdns >/dev/null 2>&1; then
+		nft delete table inet mosdns || return 1
 	fi
 }
+
+restore_forwarding() {
+	local rc=0
+	remove_redirect_table || rc=1
+	if [ -e /etc/mosdns/dnsmasq-backup.json ]; then
+		if /usr/share/mosdns/redirect.uc restore keep && /etc/init.d/dnsmasq reload >/dev/null 2>&1; then
+			rm -f /etc/mosdns/dnsmasq-backup.json || rc=1
+		else
+			rc=1
+		fi
+	fi
+	return "$rc"
+}
+
+setup_redirect_table() {
+	remove_redirect_table || return 1
+	[ "$redirect" = 1 ] && [ "$local_dns_redirect" = 1 ] && [ -x /sbin/fw4 ] || return 0
+	local lan_device
+	. /lib/functions/network.sh
+	network_get_device lan_device lan || return 1
+	case "$lan_device" in ''|*[!a-zA-Z0-9_.:-]*) return 1;; esac
+	# Keep traffic already addressed to a local resolver (including DHCP hostnames).
+	nft -f - <<-NFT
+	table inet mosdns {
+	 chain prerouting {
+	  type nat hook prerouting priority -95; policy accept;
+	  iifname "$lan_device" fib daddr type != local meta l4proto { tcp, udp } th dport 53 counter redirect to :$listen_port comment "MosDNS"
+	 }
+	}
+NFT
+}
+
+redirect_setup() {
+	if [ "$redirect" != 1 ]; then restore_forwarding; return; fi
+	probe_dns "$listen_port" +notcp && probe_dns "$listen_port" +tcp || return 1
+	/usr/share/mosdns/redirect.uc apply "$listen_port" || return 1
+	/etc/init.d/dnsmasq reload >/dev/null 2>&1 || return 1
+	probe_dns 53 +notcp && probe_dns 53 +tcp || return 1
+	setup_redirect_table
+}
+
+# A stopped service must not be resurrected by WAN or cron. If procd exhausts
+# respawns, restore dnsmasq rather than leaving it on a dead local upstream.
+check_forwarding() (
+	[ -e /etc/mosdns/dnsmasq-backup.json ] || exit 0
+	lock_operation || exit 0
+	local pid="$(instance_pid)"
+	if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null || [ "$(cat "$RUNDIR/ready.pid" 2>/dev/null)" != "$pid" ]; then
+		restore_forwarding || exit 1
+		report_status false stopped 'MosDNS stopped unexpectedly; previous DNS forwarding restored.'
+	elif load_settings && [ "$redirect" = 1 ] && [ "$local_dns_redirect" = 1 ] && [ -x /sbin/fw4 ] && ! nft list table inet mosdns >/dev/null 2>&1; then
+		setup_redirect_table
+	fi
+)
+
+refresh_wan() (
+	local pid="$(instance_pid)" latest
+	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || exit 0
+	[ "$(uci -q get mosdns.config.configfile)" = "$GENERATED" ] || exit 0
+	uci -q show mosdns | grep -q "\.use_default_dns='1'" || exit 0
+	latest="$("$MOSDNS_SCRIPT" default_dns)" || exit 1
+	[ "$latest" != "$(cat "$RUNDIR/interface-dns" 2>/dev/null)" ] || exit 0
+	MOSDNS_REQUIRE_RUNNING=1 reload
+)
 
 prepare_instance() {
 	MOSDNS_START_FAILED=1
 	if [ "${MOSDNS_TRANSACTION:-0}" != 1 ]; then
-		mkdir -p "$RUNDIR"
-		mkdir "$RUNDIR/apply.lock" 2>/dev/null || { report_status false busy 'Another service operation is in progress.'; return 1; }
+		lock_operation || { report_status false busy 'Another service operation is in progress.'; return 1; }
 		MOSDNS_START_LOCK=1
 	fi
 	if [ "${MOSDNS_PREPARED:-0}" != 1 ]; then
 		prepare_config 2>"$RUNDIR/apply-error.log" || { report_status false validation 'Configuration validation failed; see system log.'; return 1; }
 	fi
-	load_settings || return 1
+	if [ "${MOSDNS_PREPARED:-0}" != 1 ] && [ -z "$(instance_pid)" ]; then
+		restore_forwarding || return 1
+	fi
 	if [ "$enabled" != 1 ]; then
-		/usr/share/mosdns/redirect.uc restore || return 1
+		restore_forwarding || return 1
 		setcron || return 1
 		report_status true disabled ''
 		MOSDNS_START_FAILED=0
@@ -225,7 +305,6 @@ prepare_instance() {
 	procd_set_param respawn 3600 5 3
 	procd_set_param term_timeout 30
 	procd_close_instance
-	setcron || return 1
 	MOSDNS_START_FAILED=0
 }
 
@@ -236,22 +315,55 @@ start_service() {
 	prepare_instance
 	local rc=$?
 	if [ "$rc" != 0 ] && [ "${MOSDNS_TRANSACTION:-0}" != 1 ]; then
-		[ "${MOSDNS_START_LOCK:-0}" != 1 ] || rmdir "$RUNDIR/apply.lock"
+		if [ "${MOSDNS_START_LOCK:-0}" = 1 ]; then
+			[ -n "$(instance_pid)" ] || restore_forwarding
+			unlock_operation
+		fi
 		exit "$rc"
 	fi
 	return "$rc"
 }
 
+save_lastgood() {
+	local next old
+	next="$(mktemp -d "$RUNDIR/lastgood.XXXXXX")" || return 1
+	old="$(readlink "$RUNDIR/lastgood" 2>/dev/null)"
+	if cp "$RUNTIME_CONF" "$next/config" &&
+		printf '%s\n' "$CONF" "$listen_port" "$listen_port_api" "$redirect" "$local_dns_redirect" > "$next/settings" &&
+		cp "$RUNDIR/fingerprint.next" "$next/fingerprint" &&
+		ln -s "${next##*/}" "$RUNDIR/lastgood.next" &&
+		mv -Tf "$RUNDIR/lastgood.next" "$RUNDIR/lastgood"; then
+		case "$old" in lastgood.??????) rm -f "$RUNDIR/$old/config" "$RUNDIR/$old/settings" "$RUNDIR/$old/fingerprint"; rmdir "$RUNDIR/$old" 2>/dev/null;; esac
+		cp "$next/fingerprint" /etc/mosdns/config.fingerprint || logger -t mosdns 'Could not persist cache fingerprint.'
+		return 0
+	fi
+	rm -f "$RUNDIR/lastgood.next" "$next/config" "$next/settings" "$next/fingerprint"
+	rmdir "$next"
+	return 1
+}
+
+restore_lastgood() {
+	local snapshot="$RUNDIR/lastgood"
+	[ -s "$snapshot/settings" ] && [ -s "$snapshot/config" ] || return 1
+	{
+		read -r CONF && read -r listen_port && read -r listen_port_api && read -r redirect && read -r local_dns_redirect
+	} < "$snapshot/settings" || return 1
+	enabled=1
+	if [ "$CONF" = "$GENERATED" ]; then
+		cp "$snapshot/config" "$RUNDIR/candidate.json" || return 1
+	else
+		cp "$snapshot/config" "$RUNDIR/candidate-custom.yaml" || return 1
+	fi
+	MOSDNS_PREPARED=1 MOSDNS_INVALIDATE=1 MOSDNS_ROLLBACK=1 start
+}
+
 check_started() {
 	[ "$MOSDNS_START_FAILED" = 0 ] || return 1
 	[ "$enabled" = 1 ] || return 0
-	if wait_ready && redirect_setup; then
+	if wait_ready && redirect_setup && setcron; then
 		if [ "${MOSDNS_ROLLBACK:-0}" != 1 ]; then
-			cp "$RUNDIR/fingerprint.next" /etc/mosdns/config.fingerprint || return 1
-			printf '{"port":%s,"api":%s,"redirect":%s,"hijack":%s}\n' "$listen_port" "$listen_port_api" "$redirect" "$local_dns_redirect" > /etc/mosdns/runtime-state.json.tmp
-			mv /etc/mosdns/runtime-state.json.tmp /etc/mosdns/runtime-state.json || return 1
-			cp "$RUNTIME_CONF" "$RUNDIR/lastgood.runtime" || return 1
-			printf '%s\n' "$CONF" > "$RUNDIR/lastgood.configfile" || return 1
+			save_lastgood || return 1
+			if [ -f "$RUNDIR/interface-dns.next" ]; then mv "$RUNDIR/interface-dns.next" "$RUNDIR/interface-dns"; fi
 		fi
 		report_status true running ''
 		return 0
@@ -261,92 +373,67 @@ check_started() {
 }
 
 service_started() {
-	check_started
-	local rc=$?
+	local rc=0
+	check_started || rc=$?
+	if [ "$rc" != 0 ]; then restore_forwarding || logger -t mosdns 'DNS forwarding recovery failed.'; fi
 	if [ "${MOSDNS_START_LOCK:-0}" = 1 ]; then
-		rmdir "$RUNDIR/apply.lock"
+		unlock_operation
 		MOSDNS_START_LOCK=0
 	fi
 	return "$rc"
 }
 
 service_stopped() {
-	wait_stopped "$MOSDNS_STOP_PID"
-	local rc=$?
+	local rc=0
+	wait_stopped "$MOSDNS_STOP_PID" || rc=$?
 	if [ "${MOSDNS_STOP_LOCK:-0}" = 1 ]; then
-		rmdir "$RUNDIR/apply.lock"
+		unlock_operation
 		MOSDNS_STOP_LOCK=0
 	fi
 	[ "${MOSDNS_STOP_FAILED:-0}" = 0 ] && return "$rc"
 	return 1
 }
 
-# procd submits the instance after start_service returns, so readiness belongs
-# to the synchronous reload wrapper after `start`, not inside start_service.
-reload_service() {
-	mkdir -p "$RUNDIR"
-	mkdir "$RUNDIR/apply.lock" 2>/dev/null || { report_status false busy 'Another apply is in progress.'; return 1; }
-	trap 'rmdir "$RUNDIR/apply.lock" 2>/dev/null' EXIT HUP INT TERM
-	local rc=0 pid MOSDNS_TRANSACTION=1
+reload_service() (
+	lock_operation || { report_status false busy 'Another apply is in progress.'; return 1; }
+	local MOSDNS_TRANSACTION=1
+	if [ "${MOSDNS_REQUIRE_RUNNING:-0}" = 1 ] && [ -z "$(instance_pid)" ]; then return 0; fi
 	report_status true validating ''
-	if ! prepare_config 2>"$RUNDIR/apply-error.log"; then
-		report_status false validation 'Configuration validation failed; previous service is unchanged.'
-		rmdir "$RUNDIR/apply.lock"; return 1
+	if ! prepare_config 2>"$RUNDIR/apply-error.log" || ! candidate_unchanged; then
+		report_status false validation 'Configuration validation failed or settings changed; previous service is unchanged.'
+		return 1
 	fi
-	pid="$(instance_pid)"
-	stop
-	if ! wait_stopped "$pid"; then
-		report_status false stopping 'Old process did not exit; cache and runtime configuration were not replaced.'
-		rmdir "$RUNDIR/apply.lock"; return 1
+	if ! stop; then
+		report_status false stopping 'Could not stop the previous instance or release its DNS forwarding.'
+		return 1
 	fi
-	MOSDNS_PREPARED=1 MOSDNS_INVALIDATE=1 start
-	local start_rc=$?
-	if [ "$enabled" != 1 ]; then
-		/usr/share/mosdns/redirect.uc restore || rc=1
-	elif [ "$start_rc" = 0 ]; then
-		cp "$RUNDIR/fingerprint.next" /etc/mosdns/config.fingerprint || rc=1
-		[ "$rc" = 0 ] && report_status true running ''
+	if MOSDNS_PREPARED=1 MOSDNS_INVALIDATE="${MOSDNS_INVALIDATE:-1}" start; then return 0; fi
+	if stop && restore_geodata && restore_lastgood; then
+		report_status false rolled_back 'New configuration failed; previous DNS service recovered. Saved settings were not reverted.'
 	else
-		# No UCI rollback: LuCI has already committed it. Retain last working
-		# generated runtime, expose failure, and let user correct configuration.
-		pid="$(instance_pid)"; stop
-		if wait_stopped "$pid"; then
-			restore_geodata || { report_status false rollback 'Could not restore previous rule data.'; return 1; }
-			local previous_conf="$(cat "$RUNDIR/lastgood.configfile" 2>/dev/null)"
-			if [ -n "$previous_conf" ] && [ -s "$RUNDIR/lastgood.runtime" ]; then
-				if [ "$previous_conf" = "$GENERATED" ]; then
-					cp "$RUNDIR/lastgood.runtime" "$RUNDIR/candidate.json"
-				else
-					cp "$RUNDIR/lastgood.runtime" "$RUNDIR/candidate-custom.yaml"
-				fi
-				MOSDNS_PREPARED=1 MOSDNS_INVALIDATE=1 MOSDNS_ROLLBACK=1 MOSDNS_ROLLBACK_CONF="$previous_conf" start
-			elif [ "$CONF" = "$GENERATED" ] && [ -s "$RUNDIR/previous.json" ]; then
-				cp "$RUNDIR/previous.json" "$RUNDIR/candidate.json"
-				MOSDNS_PREPARED=1 MOSDNS_INVALIDATE=1 MOSDNS_ROLLBACK=1 start
-			fi
-		fi
-		report_status false startup 'New configuration failed startup; previous runtime was restored when available. Saved settings were not reverted.'
-		rc=1
+		restore_forwarding || logger -t mosdns 'DNS forwarding recovery failed.'
+		report_status false rollback 'New configuration failed and the previous MosDNS runtime could not be recovered.'
 	fi
-	rmdir "$RUNDIR/apply.lock"
-	trap - EXIT HUP INT TERM
-	return "$rc"
-}
+	return 1
+)
+
+restart() { MOSDNS_INVALIDATE=0 reload; }
 
 stop_service() {
 	MOSDNS_STOP_PID="$(instance_pid)"
 	MOSDNS_STOP_FAILED=0
 	if [ "${MOSDNS_TRANSACTION:-0}" != 1 ]; then
-		mkdir -p "$RUNDIR"
-		mkdir "$RUNDIR/apply.lock" 2>/dev/null || { report_status false busy 'Another service operation is in progress.'; exit 1; }
+		lock_operation || { report_status false busy 'Another service operation is in progress.'; exit 1; }
 		MOSDNS_STOP_LOCK=1
 	fi
-	# Restore resolver connectivity even for an explicit stop of an enabled
-	# service. The following verified start will take a fresh snapshot.
-	/usr/share/mosdns/redirect.uc restore || MOSDNS_STOP_FAILED=1
-	/etc/init.d/dnsmasq reload >/dev/null 2>&1 || MOSDNS_STOP_FAILED=1
-	command -v nft >/dev/null 2>&1 && nft list table inet mosdns >/dev/null 2>&1 && nft delete table inet mosdns
+	if ! restore_forwarding; then
+		report_status false stopping 'Could not restore DNS forwarding; MosDNS was not stopped.'
+		[ "${MOSDNS_STOP_LOCK:-0}" != 1 ] || unlock_operation
+		# rc.common ignores the return from stop_service and would kill MosDNS.
+		exit 1
+	fi
+	setcron stop || logger -t mosdns 'Could not remove scheduled MosDNS jobs.'
 	return 0
 }
 
-flush_cache() { reload_service; }
+flush_cache() { reload; }

@@ -21,6 +21,7 @@ def initial():
 class State:
     def reset(self):
         self.data = initial(); self.calls=[]; self.changes=[]; self.files={'/etc/mosdns/rule/a.txt':'domain:example.org\n', '/etc/mosdns/rule/map.txt':'10.0.0.0/8\n'}; self.fail_write=False
+        self.interface_dns = {'servers':['192.0.2.53','2001:db8::53'], 'fallback':False}
     def rpc(self, req):
         if req.get('method') == 'list': return {'jsonrpc':'2.0', 'id':req['id'], 'result':{}}
         _, obj, method, args = req['params']; self.calls.append((obj,method,args))
@@ -49,6 +50,8 @@ class State:
                 else:
                     path='/etc/mosdns/rule/v2_'+args['section']+'.txt'; self.files[path]=args['content']; result={'success':True,'rule_file':path}
             elif method == 'get_apply_status': result={'phase':'applied','success':True}
+            elif method == 'read_custom_config': result={'success':False}
+            elif method == 'get_interface_dns': result=self.interface_dns
             else: result={'success':True}
         elif obj == 'service': result={'mosdns':{'instances':{'main':{'running':True}}}}
         elif obj == 'file': result={'data':''}
@@ -139,9 +142,6 @@ def run(args):
         def cancellation():
             for view,typ in [('rules_v2','rule'),('ip_mapping_v2','ip_map'),('dns_groups_v2','dns_group')]:
                 load(view); before=copy.deepcopy(state.data)
-                if typ=='dns_group':
-                    page.locator('.cbi-section-create-name').fill('dns_cancelled')
-                    page.locator('.cbi-section-create-name').press('Tab')
                 page.locator('.cbi-button-add').click(); modal().wait_for(state='visible')
                 if typ=='rule':
                     options=modal().get_by_label('DNS group',exact=True).locator('option').all_text_contents()
@@ -159,6 +159,40 @@ def run(args):
             page.locator('[data-sid="dns_spare"] .cbi-button-remove').click()
             assert 'dns_spare' in state.data, 'referenced group must not be deleted'
         check('stable-group-rename-protected-delete',group_ids)
+        def interface_dns_preview():
+            from playwright.sync_api import expect
+            load('dns_groups_v2')
+            row = page.locator('[data-sid="dns_spare"]')
+            dns_cell = row.locator('.td[data-name="dns"]')
+            editor = modal().locator('[data-name="dns"]')
+            preview = modal().locator('[data-name="_interface_dns"]')
+            expect(dns_cell).to_have_text('1.1.1.1')
+            edit('dns_spare')
+            field('use_default_dns').check()
+            expect(editor).to_be_hidden()
+            expect(preview.locator('output')).to_have_text('192.0.2.53 2001:db8::53')
+            expect(preview).to_be_visible()
+            save_modal()
+            expect(dns_cell).to_have_text('192.0.2.53 2001:db8::53')
+            assert state.data['dns_spare']['use_default_dns']=='1'
+            assert state.data['dns_spare']['dns']==['1.1.1.1']
+            assert '_interface_dns' not in state.data['dns_spare']
+            expect(page.locator('[data-sid="dns_main"] .td[data-name="dns"]')).to_have_text('8.8.8.8')
+            state.interface_dns = {'servers':['119.29.29.29','223.5.5.5'], 'fallback':True}
+            page.reload()
+            expect(dns_cell).to_have_text('Fallback DNS: 119.29.29.29 223.5.5.5')
+            state.interface_dns = {}
+            page.reload()
+            expect(dns_cell).to_have_text('Unable to read interface DNS.')
+            edit('dns_spare')
+            field('use_default_dns').uncheck()
+            expect(preview).to_be_hidden()
+            expect(editor).to_be_visible()
+            save_modal()
+            expect(dns_cell).to_have_text('1.1.1.1')
+            assert state.data['dns_spare']['use_default_dns']=='0'
+            assert state.data['dns_spare']['dns']==['1.1.1.1']
+        check('interface-dns-preview-retains-custom-upstreams',interface_dns_preview)
         def file_save():
             load('rules_v2'); edit('rule_a'); modal().locator('textarea').fill('domain:changed.example\n'); save_modal()
             ref=state.data['rule_a']['rule_file']; assert state.files[ref]=='domain:changed.example\n'
@@ -183,9 +217,11 @@ def run(args):
         check('add-save-rename-delete-rule-id',add_rule)
         def write_failure():
             load('rules_v2'); ref=state.data['rule_a']['rule_file']; state.fail_write=True
-            edit('rule_a'); modal().locator('textarea').fill('domain:must-not-save.example\n')
+            edit('rule_a'); field('name').fill('Must not save'); modal().locator('textarea').fill('domain:must-not-save.example\n')
             modal().get_by_role('button',name='Save',exact=True).click()
             page.get_by_text('Fixture disk full',exact=False).first.wait_for()
+            dismiss(); saved()
+            assert state.data['rule_a']['name']=='First rule'
             assert state.data['rule_a']['rule_file']==ref
             assert not any(c[0]=='uci' and c[1]=='set' and 'rule_file' in c[2].get('values',{}) for c in state.calls)
         check('failed-file-write-preserves-pointer',write_failure)

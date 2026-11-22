@@ -46,7 +46,7 @@ return view.extend({
 					logTextarea.value = res.log;
 					logTextarea.scrollTop = logTextarea.scrollHeight;
 
-					if (res.log.match(/UPDATE_FINISHED/)) {
+					if (res.log.match(/^UPDATE_FINISHED$/m)) {
 						statusMsg.textContent = _('Update success');
 						statusMsg.classList.remove('spinning');
 						statusMsg.style.color = '#19be6b';
@@ -55,7 +55,7 @@ return view.extend({
 						return false;
 					}
 
-					if (res.log.match(/UPDATE_EXITED/)) {
+					if (res.log.match(/^UPDATE_EXITED$/m)) {
 						statusMsg.textContent = _('Update failed');
 						statusMsg.classList.remove('spinning');
 						statusMsg.style.color = '#ed4014';
@@ -78,13 +78,22 @@ return view.extend({
 
 		return callStartUpdate().then(res => {
 			if (res.success) {
-				const interval = window.setInterval(() => {
-					pollLog().then(continuePolling => {
-						if (!continuePolling) {
-							window.clearInterval(interval);
+				const deadline = Date.now() + 10 * 60 * 1000;
+				const poll = async () => {
+					if (!statusMsg.isConnected) return;
+					try {
+						if (Date.now() < deadline) {
+							if (await pollLog()) window.setTimeout(poll, 1000);
+							return;
 						}
-					});
-				}, 1000);
+					} catch (error) {
+						if (Date.now() < deadline) { window.setTimeout(poll, 2000); return; }
+					}
+					statusMsg.textContent = _('The database update did not return a result. Check the update log.');
+					statusMsg.classList.remove('spinning');
+					closeButton.style.display = 'inline';
+				};
+				window.setTimeout(poll, 1000);
 			} else {
 				if (res.error && res.error.match(/Another update is already in progress/)) {
 					statusMsg.textContent = _('Another update is already in progress.');

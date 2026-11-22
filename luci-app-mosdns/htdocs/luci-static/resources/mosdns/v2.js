@@ -9,17 +9,13 @@ const readFile = rpc.declare({object: 'luci.mosdns', method: 'read_rule_file', p
 const writeFile = rpc.declare({object: 'luci.mosdns', method: 'write_rule_file', params: ['section', 'content'], expect: {'': {}}});
 
 const applyStatus = rpc.declare({object:'luci.mosdns', method:'get_apply_status', expect:{'':{}}});
-const serviceStatus = rpc.declare({object:'service', method:'list', params:['name'], expect:{'':{}}});
 
 return baseclass.extend({
 	render: function(map) {
 		const status = E('p', {'class':'mosdns-v2-status', 'role':'status', 'aria-live':'polite'}, _('Checking service status…'));
 		const update = function() {
-			return Promise.all([applyStatus(), serviceStatus('mosdns')]).then(function(result) {
-				const instances = ((result[1].mosdns || {}).instances || {});
-				const running = Object.keys(instances).some(function(key) { return instances[key].running; });
-				const state = result[0];
-				status.textContent = (running ? _('MosDNS is running.') : _('MosDNS is stopped.')) + ' ' +
+			return applyStatus().then(function(state) {
+				status.textContent = (state.running ? _('MosDNS is running.') : _('MosDNS is stopped.')) + ' ' +
 					(state.phase === 'unknown' ? _('No apply result recorded.') :
 					 state.success === false ? _('Last apply failed: ') + (state.error || _('Unknown error')) :
 					 state.phase === 'validating' ? _('Applying configuration…') :
@@ -65,6 +61,34 @@ return baseclass.extend({
 		option.rmempty = false;
 		return option;
 	},
+	transactionalEditor: function(section) {
+		section.addModalOptions = function(modalSection) {
+			const map = modalSection.map;
+			const data = map.data;
+			const parse = map.parse;
+			const warning = E('p', {class: 'alert-message error', role: 'alert', hidden: true});
+			map.parse = async function() {
+				warning.hidden = true;
+				const writes = [];
+				this.data = Object.create(data, {
+					set: { value: (...args) => writes.push(['set', args]) },
+					unset: { value: (...args) => writes.push(['unset', args]) }
+				});
+				try {
+					await parse.call(this);
+				} catch (error) {
+					warning.textContent = error.message;
+					warning.hidden = false;
+					this.root.prepend(warning);
+					throw error;
+				} finally {
+					this.data = data;
+				}
+				for (const [method, args] of writes)
+					data[method](...args);
+			};
+		};
+	},
 	content: function(section, key, title, description) {
 		const values = {}, errors = {};
 		const warning = section.option(form.DummyValue, key + '_read_error', _('Rule file status'));
@@ -96,10 +120,11 @@ return baseclass.extend({
 			const content = String(value || '').replace(/\r\n?/g, '\n');
 			if (errors[sid] && content === '') return Promise.resolve();
 			// A failed write rejects the form save. Never persist a pointer to an unwritten file.
+			const data = this.map?.data || uci;
 			return writeFile(sid, content).then(function(res) {
 				if (!res.success || !res.rule_file)
 					throw new Error(res.error || _('Could not save rule file.'));
-				uci.set('mosdns', sid, 'rule_file', res.rule_file);
+				data.set('mosdns', sid, 'rule_file', res.rule_file);
 				values[sid] = content;
 				delete errors[sid];
 			});

@@ -1,13 +1,13 @@
 'use strict';
 'require view';
 'require form';
-'require fs';
 'require rpc';
 'require uci';
 'require ui';
 'require mosdns.v2 as v2';
 
 const version = rpc.declare({object:'luci.mosdns', method:'get_version', expect:{'':{}}});
+const readCustom = rpc.declare({object:'luci.mosdns', method:'read_custom_config', params:['revision'], expect:{'':{}}});
 const writeCustom = rpc.declare({object:'luci.mosdns', method:'write_custom_config', params:['content'], expect:{'':{}}});
 const flush = rpc.declare({object:'luci.mosdns', method:'flush_cache', expect:{'':{}}});
 
@@ -35,9 +35,24 @@ return view.extend({
 		value('basic', 'bootstrap_dns', _('Bootstrap DNS servers'), '119.29.29.29', 'ipaddr', _('Bootstrap DNS servers are used to resolve IP addresses of the DoH/DoT resolvers you specify as upstreams'));
 		o = s.taboption('basic', form.TextValue, '_custom', _('Configuration Editor'), _("This is the content of the file '/etc/mosdns/config_custom.yaml' from which your MosDNS configuration will be generated. Only accepts configuration content in yaml format."));
 		o.rows = 24; o.depends('configfile', '/etc/mosdns/config_custom.yaml');
-		o.load = function() { return fs.read('/etc/mosdns/config_custom.yaml'); };
-		o.write = function(sid, content) { return writeCustom(content.replace(/\r\n?/g, '\n')).then(function(res) { if (!res.success) throw new Error(res.error || _('Could not save custom configuration.')); }); };
+		let yamlError = '';
+		o.load = async function(sid) {
+			const revision = uci.get('mosdns', sid, 'custom_revision') || '';
+			const res = await L.resolveDefault(readCustom(revision), {});
+			yamlError = res.success ? '' : _('Could not read custom configuration. Enter replacement text to recover.');
+			return res.success ? res.content : '';
+		};
+		o.write = async function(sid, content) {
+			const res = await writeCustom(content.replace(/\r\n?/g, '\n'));
+			if (!res.success || !/^yaml-[A-Za-z0-9]+$/.test(res.revision || ''))
+				throw new Error(res.error || _('Could not save custom configuration.'));
+			uci.set('mosdns', sid, 'custom_revision', res.revision);
+		};
 		o.remove = function() {};
+		o = s.taboption('basic', form.DummyValue, '_custom_status', _('Configuration Editor'));
+		o.cfgvalue = function() { return yamlError; };
+		o.renderWidget = function() { return E('span', {}, [yamlError]); };
+		o.depends('configfile', '/etc/mosdns/config_custom.yaml');
 		value('advanced', 'concurrent', _('Concurrent'), '2', 'range(1,3)', _('DNS query request concurrency, The number of upstream DNS servers that are allowed to initiate requests at the same time'));
 		value('advanced', 'idle_timeout', _('Idle Timeout'), '30', 'and(uinteger,min(1))', _('DoH/TCP/DoT Connection Multiplexing idle timeout (default 30 seconds)'));
 		flag('advanced', 'enable_pipeline', _('TCP/DoT Connection Multiplexing'), null, _('Enable TCP/DoT RFC 7766 new Query Pipelining connection multiplexing mode'));

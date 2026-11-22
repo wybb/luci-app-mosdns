@@ -54,7 +54,7 @@ def plugins(config):
     return {p['tag']: p for p in config['plugins']}
 
 
-def map_response(config, address, sets):
+def map_response(config, address, sets, qtype=1):
     """Mirror MosDNS standalone $sequence versus jump continuation semantics."""
     all_plugins = plugins(config)
     visited = []
@@ -64,6 +64,8 @@ def map_response(config, address, sets):
         for rule in all_plugins[tag]['args']:
             condition = rule.get('matches')
             if condition == '!has_resp':
+                continue
+            if condition and condition.startswith('!qtype ') and str(qtype) in condition.split()[1:]:
                 continue
             if condition and condition.startswith('!resp_ip $') and address in sets[condition[10:]]:
                 continue
@@ -107,7 +109,18 @@ class V2Tests(unittest.TestCase):
         self.assertEqual(result['main_sequence']['args'][0]['exec'], '$stats_collector')
         self.assertEqual(result['main_sequence']['args'][1]['exec'], '$lazy_cache')
 
-    def test_ip_mapping_stop_continue_original_match_and_outer_exit(self):
+    def test_interface_dns_ignores_retained_custom_upstreams(self):
+        data = sections()
+        interface_dns = ['192.0.2.53', '2001:db8::53']
+        data[1]['use_default_dns'] = '1'
+        def addresses():
+            forward = plugins(invoke('generate', data, default_dns=interface_dns))['dns_group_group_a']
+            return [upstream['addr'] for upstream in forward['args']['upstreams']]
+        self.assertEqual(addresses(), interface_dns)
+        data[1]['use_default_dns'] = '0'
+        self.assertEqual(addresses(), data[1]['dns'])
+
+    def test_ip_mapping_stop_continue_and_query_family(self):
         data = sections() + [
             {'.type': 'ip_map', '.name': 'one', 'ip_map_target': ['1.2.3.4'], 'continue_match': '0'},
             {'.type': 'ip_map', '.name': 'two', 'ip_map_target': ['::1'], 'continue_match': '1'}]
@@ -117,7 +130,12 @@ class V2Tests(unittest.TestCase):
         self.assertEqual(map_response(config, '9.9.9.9', sets), ('9.9.9.9', []))
         data[2]['continue_match'] = '1'
         config = invoke('generate', data)
-        self.assertEqual(map_response(config, '8.8.8.8', sets), ('::1', ['ip_map_exec_one', 'ip_map_exec_two']))
+        self.assertEqual(map_response(config, '8.8.8.8', sets), ('1.2.3.4', ['ip_map_exec_one']))
+        self.assertEqual(map_response(config, '8.8.8.8', sets, qtype=28), ('8.8.8.8', []))
+        self.assertEqual(map_response(config, '1.2.3.4', sets, qtype=28), ('::1', ['ip_map_exec_two']))
+        data[3]['ip_map_target'] = ['5.6.7.8']
+        config = invoke('generate', data)
+        self.assertEqual(map_response(config, '8.8.8.8', sets), ('5.6.7.8', ['ip_map_exec_one', 'ip_map_exec_two']))
 
     def test_order_fallback_and_editable_group_names(self):
         for strategy, forbidden, preferred in [('auto', None, None), ('ipv4', 'qtype 28', 'prefer_ipv4'), ('ipv6', 'qtype 1', 'prefer_ipv6'), ('ipv4_first', None, 'prefer_ipv4'), ('ipv6_first', None, 'prefer_ipv6')]:
@@ -175,10 +193,11 @@ class V2Tests(unittest.TestCase):
     def test_adlist_filename_collisions_and_secure_sources(self):
         rules = [{'.type': 'rule', '.name': 'ad1', 'mode': 'builtin', 'builtin_type': 'adblock', 'ad_source': ['https://one.example/ads.txt']},
                  {'.type': 'rule', '.name': 'ad2', 'mode': 'builtin', 'builtin_type': 'adblock', 'ad_source': ['https://two.example/ads.txt']}]
-        with self.assertRaises(subprocess.CalledProcessError):
-            invoke('generate', sections() + rules)
+        compiled = plugins(invoke('generate', sections() + rules))
+        self.assertNotEqual(compiled['rule_set_ad1']['args']['files'], compiled['rule_set_ad2']['args']['files'])
         rules[1]['ad_source'] = rules[0]['ad_source']
-        invoke('generate', sections() + rules)
+        compiled = plugins(invoke('generate', sections() + rules))
+        self.assertEqual(compiled['rule_set_ad1']['args']['files'], compiled['rule_set_ad2']['args']['files'])
         for invalid in ['http://one.example/ads.txt', 'https://one.example/list?query=yes', 'https://bad host/ads.txt', 'file://relative.txt']:
             rules[0]['ad_source'] = [invalid]
             with self.assertRaises(subprocess.CalledProcessError):
@@ -216,7 +235,9 @@ class V2Tests(unittest.TestCase):
         self.assertEqual(result['dns_group_dns_cn']['args']['upstreams'][0]['addr'], '223.5.5.5')
         self.assertEqual(result['dns_group_dns_global']['args']['upstreams'][0]['addr'], '8.8.8.8')
         self.assertNotIn('stats_collector', result)
-        self.assertFalse(invoke('migrate', data)['changed'])
+        migrated = invoke('migrate', data)
+        self.assertEqual(migrated['sections'][0]['empty_mapping_migration'], '1')
+        self.assertFalse(invoke('migrate', migrated['sections'])['changed'])
         self.assertEqual(invoke('generate', parse_uci(invoke('serialize', data, raw=True))), invoke('generate', data))
 
     def test_original_upstream_fixture_migration_and_streaming_file(self):
@@ -247,7 +268,7 @@ class V2Tests(unittest.TestCase):
         positions = [executions.index(('jump ' if sid == 'rule_redirect' else '$') + 'rule_exec_' + sid)
                      for sid in expected]
         self.assertEqual(positions, sorted(positions))
-        self.assertEqual(compiled['rule_set_rule_blocklist']['type'], 'domain_set')
+        self.assertEqual(compiled['rule_set_rule_blocklist']['type'], 'adblock_set')
         self.assertFalse(invoke('migrate', result['sections'])['changed'])
 
     def test_existing_legacy_and_v2_rule_order_is_not_rebuilt(self):
@@ -311,7 +332,7 @@ const expected = ['rule_hosts','rule_redirect','rule_apple','rule_ddns','rule_wh
 assert.equal(JSON.stringify(migrated.sections.filter(s => s['.type'] === 'rule').map(s => s['.name'])), JSON.stringify(expected));
 assert.equal(core.migrate(migrated.sections).changed, false);
 const config = core.generate(migrated.sections, ['223.5.5.5']);
-assert.equal(config.plugins.find(p => p.tag === 'rule_set_rule_blocklist').type, 'domain_set');
+assert.equal(config.plugins.find(p => p.tag === 'rule_set_rule_blocklist').type, 'adblock_set');
 for (const schema of [null, '2']) {
     const original = [{'.type':'mosdns','.name':'config',schema_version:schema},
         {'.type':'dns_group','.name':'main',is_default:'1',dns:['8.8.8.8']},

@@ -40,9 +40,9 @@ return view.extend({
 			if (res.success) {
 				logTextarea.value = ''; // Clear textarea on success
 			} else {
-				ui.addNotification(null, E('p', _('Failed to clean logs.') + (res.error ? ': ' + res.error : '')), 'error');
+				ui.addNotification(null, E('p', {}, [_('Failed to clean logs.') + (res.error ? ': ' + res.error : '')]), 'error');
 			}
-		}).catch(e => ui.addNotification(null, E('p', e.message)));
+		}).catch(e => ui.addNotification(null, E('p', {}, [e.message])));
 	},
 
 	render() {

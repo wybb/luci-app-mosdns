@@ -18,7 +18,13 @@ function fixture(mode = '') {
   writefile: (p,c) => { writes++; if (mode === 'write') return null; files.set(p,mode === 'corrupt' ? c+'bad':c); return c.length; },
   rename: (a,b) => { renames++; if (mode === 'rename') return false; files.set(b,files.get(a));files.delete(a);return true; },
   unlink: p => files.delete(p), rmdir: () => true, chmod: () => true,
-  popen: command => { commands.push(command); return {read:()=>mode === 'exec_failure' ? 'service failed' : command.includes('.yaml-backup-') ? '/etc/mosdns/.yaml-backup-Ab1234' : '/etc/mosdns/rule/.write-Ab1234',close:()=>mode === 'exec_failure' ? 1 : 0}; },
+  popen: command => {
+   commands.push(command);
+   const output = mode === 'exec_failure' || mode === 'invalid_dns_json' ? 'service failed'
+    : command.includes(' default_dns_json ') ? '{"servers":["192.0.2.53"],"fallback":false}'
+    : command.includes('.yaml-') ? '/etc/mosdns/.yaml-Ab1234' : '/etc/mosdns/rule/.write-Ab1234';
+   return {read:()=>output,close:()=>mode === 'exec_failure' ? 1 : 0};
+  },
   cursor: () => {throw Error('RPC must not commit a UCI pointer');},
  };
  let js = source.replace(/\b0600\b/g, '384').replace(/^#![^\n]*\n/,'').replace(/^import .*;$/mg,'').replace('return { "luci.mosdns": methods };','globalThis.methods = methods;');
@@ -32,6 +38,12 @@ for (const mode of ['', 'exec_failure']) {
  if(mode) assert.equal(result.error,'service failed');
 }
 assert.ok(!source.includes('/plugins/lazy_cache/flush'));
+for (const mode of ['', 'exec_failure', 'invalid_dns_json']) {
+ const f=fixture(mode), result=f.call('get_interface_dns',{});
+ assert.deepEqual(JSON.parse(JSON.stringify(result)),mode ? {} : {servers:['192.0.2.53'],fallback:false});
+ assert.deepEqual(f.commands,['/usr/share/mosdns/mosdns.uc default_dns_json 2>&1']);
+ assert.equal(f.writes,0);
+}
 for (const mode of ['write','corrupt','rename']) {
  const f=fixture(mode), result=f.call('write_rule_file',{section:'cfg001',content:'example.com\n'});
  assert.equal(result.success,false,mode);assert.equal([...f.files].length,0,mode);
@@ -42,13 +54,16 @@ for (const content of ['', 'example.com\n']) {
  assert.equal(result.success,true);assert.equal(f.files.get(result.rule_file),content);
  assert.equal(f.call('read_rule_file',{name:result.rule_file}).content,content);
 }
-for (const mode of ['write','corrupt','rename','']) {
+for (const mode of ['write','corrupt','']) {
  const f=fixture(mode), target='/etc/mosdns/config_custom.yaml';
  f.files.set(target,'original');
  const result=f.call('write_custom_config',{content:'candidate'});
  assert.equal(result.success,mode === '');
- assert.equal(f.files.get(target),mode === '' ? 'candidate' : 'original');
- if(mode === '') assert.equal(f.files.get(result.backup),'original');
+ assert.equal(f.files.get(target),'original');
+ if(mode === '') {
+  assert.equal(result.revision,'yaml-Ab1234');
+  assert.equal(f.call('read_custom_config',{revision:result.revision}).content,'candidate');
+ } else assert.equal(f.files.size,1);
 }
 for (const section of ['../escape','x;touch /tmp/pwn','', 'x'.repeat(65)]) {
  const f=fixture();assert.equal(f.call('write_rule_file',{section,content:'a'}).success,false);assert.equal(f.writes,0);
@@ -58,7 +73,7 @@ for (const content of ['a\0b','a'.repeat(1048577),42]) {
 }
 for (const name of ['/etc/shadow','../../shadow','symlink']) assert.equal(fixture().call('read_rule_file',{name}).success,false);
 const acl=JSON.parse(read('luci-app-mosdns/root/usr/share/rpcd/acl.d/luci-app-mosdns.json'))['luci-app-mosdns'];
-assert.ok(Object.values(acl.read.file).every(permissions => !permissions.includes('exec')));
+assert.ok(!acl.read.file && !acl.read.ubus.service);
 for(const method of ['write_rule_file','restore_rule_defaults','start_update','clean_log','flush_cache']) {
  assert.ok(!acl.read.ubus['luci.mosdns'].includes(method));assert.ok(acl.write.ubus['luci.mosdns'].includes(method));
 }

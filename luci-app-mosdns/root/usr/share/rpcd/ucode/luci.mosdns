@@ -43,6 +43,9 @@ function get_logfile_path_internal() {
 		return uci_cursor.get('mosdns', 'config', 'log_file') || '/var/log/mosdns.log';
 	}
 
+	let revision = uci_cursor.get('mosdns', 'config', 'custom_revision');
+	if (configfile === '/etc/mosdns/config_custom.yaml' && match(revision || '', /^yaml-[A-Za-z0-9]+$/))
+		configfile = '/etc/mosdns/.' + revision + '/config.yaml';
 	let content = readfile(configfile);
 	if (content) {
 		let lines = split(content, /\r?\n/);
@@ -271,28 +274,34 @@ function read_rule_file(args) {
 }
 
 const methods = {
+	read_custom_config: {
+		args: { revision: '' },
+		call: function(request) {
+			let revision = request?.args?.revision || '';
+			if (revision && !match(revision, /^yaml-[A-Za-z0-9]+$/)) return { success: false };
+			let path = revision ? '/etc/mosdns/.' + revision + '/config.yaml' : '/etc/mosdns/config_custom.yaml';
+			let info = stat(path);
+			if (realpath(path) !== path || !info || info.type != 'file' || info.size > 1048576) return { success: false };
+			let content = readfile(path);
+			return content !== null ? { success: true, content: content } : { success: false };
+		}
+	},
 	write_custom_config: {
 		args: { content: '' },
 		call: function(request) {
 			let content = request?.args?.content;
-			if (type(content) != 'string' || length(content) > 1048576 || index(content, '\x00') >= 0)
-				return { success: false, error: 'Configuration must be text of at most 1 MiB.' };
-			let target = '/etc/mosdns/config_custom.yaml';
-			let original = readfile(target);
-			if (original === null) return { success: false, error: 'Could not read existing custom configuration.' };
-			let tmp = exec_sys('mktemp -d /etc/mosdns/.yaml-backup-XXXXXX');
-			if (tmp.code !== 0 || !match(tmp.stdout, /^\/etc\/mosdns\/\.yaml-backup-[A-Za-z0-9]+$/))
-				return { success: false, error: 'Could not prepare configuration backup.' };
-			let backup = tmp.stdout + '/config_custom.yaml';
-			let staging = tmp.stdout + '/candidate';
-			if (writefile(backup, original) !== length(original) || readfile(backup) !== original ||
-				writefile(staging, content) !== length(content) || readfile(staging) !== content || !chmod(staging, 0600) || !rename(staging, target)) {
-				unlink(staging);
+			if (type(content) != 'string' || !match(content, /\S/) || length(content) > 1048576 || index(content, '\x00') >= 0)
+				return { success: false, error: 'Configuration must be nonempty text of at most 1 MiB.' };
+			let tmp = exec_sys('mktemp -d /etc/mosdns/.yaml-XXXXXX');
+			if (tmp.code !== 0 || !match(tmp.stdout, /^\/etc\/mosdns\/\.yaml-[A-Za-z0-9]+$/))
+				return { success: false, error: 'Could not create a configuration revision.' };
+			let path = tmp.stdout + '/config.yaml';
+			if (writefile(path, content) !== length(content) || readfile(path) !== content || !chmod(path, 0600)) {
+				unlink(path);
+				rmdir(tmp.stdout);
 				return { success: false, error: 'Configuration write failed; original was preserved.' };
 			}
-			// LuCI saves this before committing its UCI mode fields. Standard Save &
-			// Apply performs validation/reload after those fields are committed.
-			return { success: true, backup: backup };
+			return { success: true, revision: substr(tmp.stdout, length('/etc/mosdns/.')) };
 		}
 	},
 	restore_rule_defaults: {
@@ -303,6 +312,13 @@ const methods = {
 			return { success: res.code === 0, error: res.code === 0 ? '' : res.stdout, message: res.stdout };
 		}
 	},
+	get_interface_dns: {
+		call: function() {
+			let res = exec_sys('/usr/share/mosdns/mosdns.uc default_dns_json');
+			let dns = res.code === 0 ? parse_json_safe(res.stdout) : null;
+			return type(dns) == 'object' ? dns : {};
+		}
+	},
 	get_apply_status: {
 		call: function() {
 			let status = parse_json_safe(readfile('/var/run/mosdns/apply-status.json'));
@@ -310,7 +326,11 @@ const methods = {
 				let detail = readfile('/var/run/mosdns/apply-error.log');
 				if (detail) status.error = (status.error || '') + '\n' + substr(detail, 0, 4096);
 			}
-			return type(status) == 'object' ? status : { success: false, error: 'No apply result is available yet.', phase: 'unknown' };
+			if (type(status) != 'object') status = { success: false, phase: 'unknown' };
+			let service = exec_sys("ubus call service list '{\"name\":\"mosdns\"}'");
+			let instance = service.code === 0 ? parse_json_safe(service.stdout) : null;
+			status.running = !!instance?.mosdns?.instances?.mosdns?.running;
+			return status;
 		}
 	},
 	read_rule_file: {
@@ -418,12 +438,12 @@ const methods = {
 	start_update: {
 		call: function() {
 			try {
-				if (stat('/var/lock/mosdns_update.lock')) {
-					return { success: false, error: 'Another update is already in progress.' };
-				}
-				exec_sys('echo "" > /var/log/mosdns_update.log');
-				exec_sys('/usr/share/mosdns/mosdns.uc update > /var/log/mosdns_update.log 2>&1 &');
-				return { success: true };
+				let res = exec_sys('exec 9>/var/lock/mosdns-web-update.flock; flock -n 9 || exit 75; ' +
+					': >/var/log/mosdns_update.log || exit 1; ' +
+					'( timeout -k 5 540 /usr/share/mosdns/mosdns.uc update || printf "\\nUPDATE_EXITED\\n" ) ' +
+					'</dev/null >>/var/log/mosdns_update.log 2>&1 &');
+				return res.code === 0 ? { success: true } : { success: false,
+					error: res.code === 75 ? 'Another update is already in progress.' : 'Unable to start database update.' };
 			} catch (e) {
 				return { success: false, error: ('' + e) };
 			}
@@ -433,11 +453,14 @@ const methods = {
 	get_update_log: {
 		call: function() {
 			try {
-				if (stat('/var/log/mosdns_update.log')) {
-					return { log: readfile('/var/log/mosdns_update.log') };
-				} else {
-					return { log: '' };
-				}
+				let path = '/var/log/mosdns_update.log', info = stat(path);
+				if (info?.type != 'file') return { log: '' };
+				let file = open(path, 'r');
+				if (!file) return { error: 'Could not open the update log.' };
+				if (info.size > 262144) file.seek(info.size - 262144);
+				let log = file.read(262144);
+				file.close();
+				return { log: log || '' };
 			} catch (e) {
 				return { error: ('' + e) };
 			}

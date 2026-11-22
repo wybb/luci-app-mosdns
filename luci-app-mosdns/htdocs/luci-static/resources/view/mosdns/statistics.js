@@ -303,9 +303,10 @@ const createSparklineSVG = (strokeColor, fillGradId) => {
 			}
 		}
 
-		tooltip.innerHTML =
-			'<div style="font-weight: 700; color: ' + strokeColor + '; font-size: 0.82rem; line-height: 1.1;">' + coord.val.toLocaleString() + '</div>' +
-			'<div style="font-size: 0.72rem; opacity: 0.75; margin-top: 0.15rem;">' + timeStr + '</div>';
+		dom.content(tooltip, [
+			E('div', { style: 'font-weight: 700; color: ' + strokeColor + '; font-size: 0.82rem; line-height: 1.1;' }, [coord.val.toLocaleString()]),
+			E('div', { style: 'font-size: 0.72rem; opacity: 0.75; margin-top: 0.15rem;' }, [timeStr])
+		]);
 		tooltip.style.display = 'block';
 
 		const rect = svgContainer.getBoundingClientRect();
@@ -586,8 +587,8 @@ const renderTopRankings = topData => {
 						class: 'mosdns-mono',
 						style: 'font-size: 0.82rem; z-index: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-right: 0.5rem;',
 						title: valTitle
-					}, valText),
-					E('span', { class: 'mosdns-badge badge-neutral mosdns-mono', style: 'z-index: 1;' }, cnt.toLocaleString())
+					}, [valText]),
+					E('span', { class: 'mosdns-badge badge-neutral mosdns-mono', style: 'z-index: 1;' }, [cnt.toLocaleString()])
 				]);
 			})
 		);
@@ -637,7 +638,7 @@ const showLogDetailsModal = item => {
 	} else if (item.status === 'NOERROR') {
 		statusBadge = E('span', { class: 'mosdns-badge badge-primary mosdns-status-badge' }, 'NOERROR');
 	} else {
-		statusBadge = E('span', { class: 'mosdns-badge badge-neutral mosdns-status-badge' }, item.status || 'NOERROR');
+		statusBadge = E('span', { class: 'mosdns-badge badge-neutral mosdns-status-badge' }, [item.status || 'NOERROR']);
 	}
 
 	const answersCount = (item.answers && item.answers.length) || 0;
@@ -646,10 +647,10 @@ const showLogDetailsModal = item => {
 		answersContent = E('div', { class: 'mosdns-answers-list' },
 			item.answers.map(a => E('div', { class: 'mosdns-answer-row' }, [
 				E('div', { style: 'display: flex; align-items: center; gap: 0.5rem; overflow: hidden; flex: 1;' }, [
-					E('span', { class: 'badge-qtype', style: 'margin: 0;' }, a.type || 'A'),
-					E('span', { class: 'mosdns-mono mosdns-answer-data', title: a.data }, a.data)
+					E('span', { class: 'badge-qtype', style: 'margin: 0;' }, [a.type || 'A']),
+					E('span', { class: 'mosdns-mono mosdns-answer-data', title: a.data }, [a.data])
 				]),
-				E('span', { class: 'mosdns-badge badge-neutral mosdns-mono mosdns-answer-ttl' }, 'TTL ' + a.ttl + 's')
+				E('span', { class: 'mosdns-badge badge-neutral mosdns-mono mosdns-answer-ttl' }, ['TTL ' + a.ttl + 's'])
 			]))
 		);
 	} else {
@@ -663,31 +664,31 @@ const showLogDetailsModal = item => {
 	const body = E('div', { style: 'padding: 0.25rem 0;' }, [
 		E('div', { class: 'mosdns-modal-header' }, [
 			E('div', { class: 'mosdns-modal-domain' }, [
-				E('span', { class: 'mosdns-mono' }, item.domain || '-'),
-				E('span', { class: 'badge-qtype' }, item.qtype || 'A')
+				E('span', { class: 'mosdns-mono' }, [item.domain || '-']),
+				E('span', { class: 'badge-qtype' }, [item.qtype || 'A'])
 			]),
 			E('div', { style: 'display: flex; align-items: center; gap: 0.5rem;' }, [
 				statusBadge,
-				E('span', { class: 'mosdns-mono ' + getLatencyClass(item.elapsed_ms), style: 'font-size: 0.85rem;' }, item.elapsed_ms + ' ms')
+				E('span', { class: 'mosdns-mono ' + getLatencyClass(item.elapsed_ms), style: 'font-size: 0.85rem;' }, [item.elapsed_ms + ' ms'])
 			])
 		]),
 
 		E('div', { class: 'mosdns-modal-meta-grid' }, [
 			E('div', { class: 'mosdns-modal-meta-item' }, [
 				E('div', { class: 'meta-label' }, _('Client IP')),
-				E('div', { class: 'meta-val mosdns-mono' }, clientInfo.display)
+				E('div', { class: 'meta-val mosdns-mono' }, [clientInfo.display])
 			]),
 			E('div', { class: 'mosdns-modal-meta-item' }, [
 				E('div', { class: 'meta-label' }, _('Time')),
-				E('div', { class: 'meta-val mosdns-mono' }, formatTimestamp(item.timestamp) + (item.timestamp ? ' (' + item.timestamp.slice(0, 10) + ')' : ''))
+				E('div', { class: 'meta-val mosdns-mono' }, [formatTimestamp(item.timestamp) + (item.timestamp ? ' (' + item.timestamp.slice(0, 10) + ')' : '')])
 			]),
 			E('div', { class: 'mosdns-modal-meta-item' }, [
 				E('div', { class: 'meta-label' }, _('Upstream')),
-				E('div', { class: 'meta-val mosdns-mono', style: 'word-break: break-all;' }, item.upstream || '-')
+				E('div', { class: 'meta-val mosdns-mono', style: 'word-break: break-all;' }, [item.upstream || '-'])
 			]),
 			E('div', { class: 'mosdns-modal-meta-item' }, [
 				E('div', { class: 'meta-label' }, _('Rule Hit')),
-				E('div', { class: 'meta-val mosdns-mono', style: 'word-break: break-all;' }, item.rule || '-')
+				E('div', { class: 'meta-val mosdns-mono', style: 'word-break: break-all;' }, [item.rule || '-'])
 			])
 		]),
 
@@ -726,7 +727,7 @@ const renderLogsTable = logsData => {
 		} else if (item.status === 'NOERROR') {
 			statusBadge = E('span', { class: 'mosdns-badge badge-primary mosdns-status-badge' }, 'NOERROR');
 		} else {
-			statusBadge = E('span', { class: 'mosdns-badge badge-neutral mosdns-status-badge' }, item.status || 'NOERROR');
+			statusBadge = E('span', { class: 'mosdns-badge badge-neutral mosdns-status-badge' }, [item.status || 'NOERROR']);
 		}
 
 		const answersText = (item.answers && item.answers.length > 0)
@@ -740,23 +741,23 @@ const renderLogsTable = logsData => {
 			title: _('Click to view full details'),
 			click: () => showLogDetailsModal(item)
 		}, [
-			E('td', { class: 'td col-time', style: 'font-size: 0.82rem; opacity: 0.7; white-space: nowrap;' }, formatTimestamp(item.timestamp)),
+			E('td', { class: 'td col-time', style: 'font-size: 0.82rem; opacity: 0.7; white-space: nowrap;' }, [formatTimestamp(item.timestamp)]),
 			E('td', {
 				class: 'td col-client mosdns-mono',
 				style: 'font-size: 0.82rem; max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;',
 				title: clientInfo.title
-			}, clientInfo.display),
+			}, [clientInfo.display]),
 			E('td', { class: 'td col-domain', style: 'max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;', title: item.domain || '-' }, [
-				E('span', { class: 'mosdns-mono', style: 'font-weight: 600;' }, item.domain || '-'),
-				E('span', { class: 'badge-qtype' }, item.qtype || 'A')
+				E('span', { class: 'mosdns-mono', style: 'font-weight: 600;' }, [item.domain || '-']),
+				E('span', { class: 'badge-qtype' }, [item.qtype || 'A'])
 			]),
 			E('td', { class: 'td col-status' }, statusBadge),
 			E('td', {
 				class: 'td col-answers mosdns-mono',
 				style: 'font-size: 0.82rem; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;',
 				title: _('Click to view full details')
-			}, answersText),
-			E('td', { class: 'td col-latency mosdns-mono ' + getLatencyClass(item.elapsed_ms), style: 'text-align: right; font-size: 0.82rem;' }, item.elapsed_ms + ' ms')
+			}, [answersText]),
+			E('td', { class: 'td col-latency mosdns-mono ' + getLatencyClass(item.elapsed_ms), style: 'text-align: right; font-size: 0.82rem;' }, [item.elapsed_ms + ' ms'])
 		]);
 	});
 
@@ -1003,7 +1004,7 @@ return view.extend({
 									ui.addNotification(null, E('p', [_('Failed to clear query logs: '), res?.error || '']), 'error');
 								}
 							} catch (e) {
-								ui.addNotification(null, E('p', e.message), 'error');
+								ui.addNotification(null, E('p', {}, [e.message]), 'error');
 							}
 						}
 					}, _('Clear'))

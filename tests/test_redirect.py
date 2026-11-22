@@ -24,7 +24,7 @@ export function cursor() {
  let data = json(readfile(getenv('TEST_STATE')));
  return {
  load: function() { return true; },
- foreach: function(pkg, kind, fn) { for (let key in data) fn({'.name':key}); },
+ foreach: function(pkg, kind, fn) { for (let key in data) fn({'.name':key, ...data[key]}); },
  get: function(pkg, section, option) { return option ? data[section][option] : data[section]; },
  set: function(pkg, section, option, value) { data[section][option] = value; return true; },
  delete: function(pkg, section, option) { delete data[section][option]; return true; },
@@ -48,11 +48,11 @@ export function cursor() {
     def test_restore_exact_lists_absence_and_other_instances(self):
         self.invoke('apply', '5335')
         modified = json.loads(self.state.read_text())
-        self.assertEqual(modified['first']['server'], ['127.0.0.1#5335'])
+        self.assertEqual(modified['first']['server'], ['127.0.0.1#5335','/example.test/192.0.2.1'])
         self.assertEqual(modified['second'], self.original['second'])
         backup = (self.path / 'mosdns/dnsmasq-backup.json').read_bytes()
         self.invoke('apply', '5353')
-        self.assertEqual((self.path / 'mosdns/dnsmasq-backup.json').read_bytes(), backup)
+        self.assertEqual(json.loads((self.path / 'mosdns/dnsmasq-backup.json').read_bytes())['values'], json.loads(backup)['values'])
         self.invoke('restore')
         self.assertEqual(json.loads(self.state.read_text()), self.original)
         self.invoke('restore')
@@ -70,6 +70,17 @@ export function cursor() {
         self.invoke('apply', '5335', success=False)
         self.assertEqual(json.loads(self.state.read_text()), self.original)
         self.assertFalse((self.path / 'mosdns/dnsmasq-backup.json').exists())
+
+    def test_legacy_backup_drops_dead_self_reference(self):
+        path = self.path / 'mosdns/dnsmasq-backup.json'
+        path.parent.mkdir()
+        prior = {'server': ['127.0.0.1#5335', '/example.test/192.0.2.1'], 'noresolv': '1', 'cachesize': '0'}
+        self.state.write_text(json.dumps({'first': prior}))
+        path.write_text(json.dumps({'section': 'first', 'values': prior}))
+        self.invoke('apply', '5335')
+        self.invoke('restore')
+        self.assertEqual(json.loads(self.state.read_text())['first'], {
+            'server': ['/example.test/192.0.2.1'], 'noresolv': '0', 'cachesize': '0'})
 
     def test_corrupt_backup_fails_closed(self):
         (self.path / 'mosdns').mkdir()

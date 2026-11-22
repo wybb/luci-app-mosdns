@@ -210,7 +210,7 @@ class V2CliTests(unittest.TestCase):
             self.assertEqual(sorted(str(p) for p in rules.rglob('*')), before)
             self.assertEqual((directory / 'mosdns.pre-v2').read_text(), original)
 
-    def test_upstream_blocklist_copy_and_filesystem_failures_are_atomic(self):
+    def test_v2_blocklist_copy_and_filesystem_failures_are_atomic(self):
         failures = [None, 'write', 'verify', 'chmod', 'rename', 'config']
         for failure in failures:
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp:
@@ -218,7 +218,9 @@ class V2CliTests(unittest.TestCase):
                 program, config = self.migration_program(directory)
                 source = directory / 'rules' / 'blocklist.txt'
                 source.write_text('good.test\n0.0.0.0 ads.test\n')
-                original = (HERE / 'test_v2_upstream.conf').read_text()
+                original = ("config mosdns 'config'\n option schema_version '2'\n"
+                            "config dns_group 'main'\n option is_default '1'\n list dns '8.8.8.8'\n"
+                            "config rule 'rule_blocklist'\n option mode 'blacklist'\n option rule_file 'blocklist.txt'\n")
                 config.write_text(original)
                 code = program.read_text()
                 if failure:
@@ -351,7 +353,7 @@ const helpers = {
 const core = vm.runInNewContext('(function(){' + modules + ';return {serialize};})()', helpers);
 function run(failure, schema, upstream, marked=false, quoted=false) {
     const data = upstream ? [{'.type':'mosdns','.name':'config'}] : [
-        {'.type':'mosdns','.name':'config', ...(schema ? {schema_version:schema} : {}), ...(marked ? {blacklist_migration_version:'1'} : {})},
+        {'.type':'mosdns','.name':'config', ...(schema ? {schema_version:schema} : {}), ...(marked ? {blacklist_migration_version:'1',empty_mapping_migration:'1'} : {})},
         {'.type':'dns_group','.name':'main',is_default:'1',dns:['8.8.8.8']},
         {'.type':'rule','.name':'block',mode:'blacklist',rule_file:'shared.txt'},
         {'.type':'rule','.name':'other',mode:'custom',rule_file:'shared.txt'},
@@ -436,7 +438,12 @@ function run(failure, schema, upstream, marked=false, quoted=false) {
         return;
     }
     const targets=Object.keys(files).filter(p=>p.endsWith('/content.txt'));
-    assert.equal(targets.length,upstream ? 1 : 2);
+    assert.equal(targets.length,upstream ? 0 : 2);
+    if (upstream) {
+        assert.equal(sanitizerCalls,0);
+        assert(files[config].includes("option 'legacy_adblock' '1'"));
+        assert(files[config].includes("option 'rule_file' '/etc/mosdns/rule/blocklist.txt'"));
+    }
     targets.forEach(path=>assert.equal(files[path],cleaned));
     if (!upstream) {
         if (!quoted) assert.equal((files[config].match(/option 'rule_file' 'shared.txt'/g)||[]).length,2);

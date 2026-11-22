@@ -19,7 +19,7 @@ return view.extend({
 						if (!res.success) throw new Error(res.error || _('Restore failed.'));
 						ui.hideModal();
 						window.location.reload();
-					}).catch(function(error) { ui.addNotification(null, E('p', error.message), 'error'); });
+					}).catch(function(error) { ui.addNotification(null, E('p', {}, [error.message]), 'error'); });
 				})}, _('Restore and reload'))
 			])
 		]);
@@ -35,6 +35,7 @@ return view.extend({
 		reset.inputtitle = _('Restore default configuration'); reset.onclick = this.restore.bind(this, false);
 		s = m.section(form.GridSection, 'rule', _('Ordered rules'));
 		s.anonymous = true; s.addremove = true; s.sortable = true; s.nodescriptions = true;
+		v2.transactionalEditor(s);
 		let o = s.option(form.Flag, 'enabled', _('Enabled')); o.default = '1'; o.rmempty = false;
 		o = s.option(form.Value, 'name', _('Name')); o.rmempty = false;
 		o = s.option(form.ListValue, 'mode', _('Mode'));

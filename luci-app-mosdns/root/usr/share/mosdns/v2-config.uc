@@ -6,6 +6,18 @@ export function values(value) {
 	return value ? filter(split(value, /\s+/), v => length(v) > 0) : [];
 }
 
+// Use the full source identity; two different URLs must never reuse a live list.
+export function ad_cache_path(url) {
+	if (!match(url, /^https:\/\/[^ \t\r\n]+$/)) die('Unsupported adblock source');
+	let parts = split(url, '/'), filename = parts[length(parts) - 1];
+	if (!match(filename, /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/)) die('Adblock URL requires a safe plain filename');
+	let id = replace(replace(replace(b64enc(url), /\+/g, '-'), /\//g, '_'), /=+$/, '');
+	// Split long identities into directory components below the filesystem name limit.
+	let path = '/etc/mosdns/rule/adlist/sources/';
+	while (length(id) > 100) { path += substr(id, 0, 100) + '/'; id = substr(id, 100); }
+	return path + id + '/list.txt';
+}
+
 function integer(value, fallback, min, max, label) {
 	if (value == null || value == '') value = fallback;
 	if (!match('' + value, /^[0-9]+$/)) die(label + ': expected integer');
@@ -139,7 +151,7 @@ export function generate(sections, default_dns) {
 		apple_domain: ['/var/mosdns/geosite_apple.txt'],
 		stream_media: ['/var/mosdns/geosite_disney.txt', '/var/mosdns/geosite_netflix.txt', '/var/mosdns/geosite_hulu.txt', '/etc/mosdns/rule/streaming.txt']
 	};
-	let ad_filenames = {};
+	let mapped_ttls = [];
 	for (let i = 0; i < length(rules); i++) {
 		let r = rules[i];
 		if (!flag(r.enabled, true)) continue;
@@ -155,21 +167,14 @@ export function generate(sections, default_dns) {
 					if (substr(source, 7, 1) != '/') die('Adblock file source requires an absolute path');
 					push(files, rule_path(substr(source, 7), null));
 				}
-				else {
-					if (!match(source, /^https:\/\/[^ \t\r\n]+$/)) die('Unsupported adblock source');
-					let parts = split(source, '/'), filename = parts[length(parts) - 1];
-					if (!match(filename, /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/)) die('Adblock URL requires a safe plain filename');
-					if (ad_filenames[filename] && ad_filenames[filename] != source) die('Duplicate adlist filename: ' + filename);
-					ad_filenames[filename] = source;
-					push(files, rule_path('/etc/mosdns/rule/adlist/' + filename, null));
-				}
+				else push(files, ad_cache_path(source));
 			}
 			if (!length(files)) die('Adblock rule requires a source');
 			add(set, 'adblock_set', { files: files });
 			push(sequence, { matches: 'qname $' + set, exec: 'reject 3' });
 		} else if (mode == 'blacklist') {
 			if (r.blacklist_type && index(['domain', 'ptr'], r.blacklist_type) < 0) die('Invalid blacklist type');
-			add(set, 'domain_set', { files: files });
+			add(set, r.legacy_adblock == '1' && r.blacklist_type != 'ptr' ? 'adblock_set' : 'domain_set', { files: files });
 			push(sequence, { matches: r.blacklist_type == 'ptr' ? ['qtype 12', 'qname $' + set] : 'qname $' + set, exec: 'reject 3' });
 		} else if (mode == 'hosts' || mode == 'redirect') {
 			add(set, mode, { files: files });
@@ -186,7 +191,14 @@ export function generate(sections, default_dns) {
 			strategy(sequence, r.ip_strategy || (r.builtin_type == 'noncn_domain' ? 'ipv4' : r.builtin_type == 'stream_media' ? 'ipv4_first' : 'auto'));
 			push(sequence, { exec: '$' + known[group] });
 			let ttl = integer(r.ttl, 0, 0, 2147483647, 'rule TTL');
-			if (ttl) push(sequence, { matches: 'has_resp', exec: 'ttl ' + ttl + '-' + ttl });
+			if (ttl) {
+				push(sequence, { matches: 'has_resp', exec: 'ttl ' + ttl + '-' + ttl });
+				if (length(maps)) {
+					let marker = 100000 + i;
+					push(sequence, { matches: 'has_resp', exec: 'mark ' + marker });
+					push(mapped_ttls, { matches: 'mark ' + marker, exec: 'ttl ' + ttl + '-' + ttl });
+				}
+			}
 		} else die('Unknown rule mode: ' + mode);
 		add(tag, 'sequence', sequence);
 		// Redirect is recursive middleware: keep the remaining routing chain inside it.
@@ -202,11 +214,18 @@ export function generate(sections, default_dns) {
 			if (!valid_ip(targets[j])) die('IP mapping target must be an IP address');
 		add(set, 'ip_set', { files: [rule_path(m.rule_file, 'ip-map-' + id + '.txt')] });
 		// Guard before rewriting. accept exits all enclosing sequences, not just this map.
-		let sequence = [{ matches: '!resp_ip $' + set, exec: 'return' }, { exec: 'black_hole ' + join(' ', targets) }];
-		if (!flag(m.continue_match, true)) push(sequence, { exec: 'accept' });
+		let families = [];
+		if (length(filter(targets, address => index(address, ':') < 0))) push(families, '1');
+		if (length(filter(targets, address => index(address, ':') >= 0))) push(families, '28');
+		let sequence = [{ matches: '!qtype ' + join(' ', families), exec: 'return' }, { matches: '!resp_ip $' + set, exec: 'return' }, { exec: 'black_hole ' + join(' ', targets) }];
+		if (!flag(m.continue_match, true)) {
+			for (let j = 0; j < length(mapped_ttls); j++) push(sequence, mapped_ttls[j]);
+			push(sequence, { exec: 'accept' });
+		}
 		add(tag, 'sequence', sequence);
 		push(response, { exec: 'jump ' + tag });
 	}
+	for (let j = 0; j < length(mapped_ttls); j++) push(response, mapped_ttls[j]);
 	push(response, { matches: 'has_resp', exec: 'accept' });
 	add('has_resp_sequence', 'sequence', response);
 	strategy(main, c.fallback_ip_strategy);

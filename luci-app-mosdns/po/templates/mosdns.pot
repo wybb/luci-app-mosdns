@@ -1668,6 +1668,12 @@ msgstr ""
 msgid "Use interface DNS"
 msgstr ""
 
+msgid "Fallback DNS: %s"
+msgstr ""
+
+msgid "Unable to read interface DNS."
+msgstr ""
+
 #: luci-app-mosdns/htdocs/luci-static/resources/view/mosdns/dns_groups_v2.js:13
 msgid "Used when no routing rule returns an answer. Renaming a group does not change its rule references."
 msgstr ""
@@ -1710,4 +1716,10 @@ msgid "Replace DNS groups, routing rules and IP mappings with defaults. Applies 
 msgstr ""
 
 msgid "Rules run from top to bottom. Reorder to change priority. Unmatched requests use the default DNS group."
+msgstr ""
+
+msgid "Could not read custom configuration. Enter replacement text to recover."
+msgstr ""
+
+msgid "The database update did not return a result. Check the update log."
 msgstr ""

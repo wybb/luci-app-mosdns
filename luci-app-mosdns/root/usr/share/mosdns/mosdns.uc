@@ -5,6 +5,7 @@
 import { popen, mkdir, unlink, writefile, open, stat, stdout, readfile, rename, rmdir } from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
+import { ad_cache_path } from './v2-config.uc';
 
 function to_array(val) {
 	let res =[];
@@ -49,6 +50,10 @@ function reload_service() {
 	checked('/etc/init.d/mosdns reload');
 }
 
+function reload_running_service() {
+	checked('MOSDNS_REQUIRE_RUNNING=1 /etc/init.d/mosdns reload');
+}
+
 // Copy to a same-directory temporary file, then atomically publish. Never
 // remove a live/custom file to make room for a replacement.
 function atomic_copy(source, target) {
@@ -59,14 +64,6 @@ function atomic_copy(source, target) {
 		unlink(tmp);
 		die('Could not publish ' + target);
 	}
-}
-
-function remote_name(url) {
-	if (!match(url, /^https:\/\/[^ \t\r\n]+$/)) die('Only HTTPS adlist sources are supported.');
-	let parts = split(url, '/');
-	let name = parts[length(parts) - 1];
-	if (!match(name, /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/)) die('Invalid adlist filename.');
-	return name;
 }
 
 function interface_dns(wan_only) {
@@ -94,10 +91,8 @@ function interface_dns(wan_only) {
 		}
 	}
 
-	if (length(dns_list) === 0) {
-		dns_list =['119.29.29.29', '223.5.5.5'];
-	}
-	print(join(" ", dns_list) + "\n");
+	let fallback = length(dns_list) === 0;
+	return { servers: fallback ? ['119.29.29.29', '223.5.5.5'] : dns_list, fallback: fallback };
 }
 
 function ad_settings(c) {
@@ -146,8 +141,8 @@ function get_adlist() {
 		} else if (index(url, 'file://') === 0) {
 			push(adlist, substr(url, 7));
 		} else {
-			let filename = remote_name(url);
-			let local_path = `/etc/mosdns/rule/adlist/${filename}`;
+			let local_path = ad_cache_path(url);
+			checked('mkdir -p ' + shell_quote(replace(local_path, /\/[^/]+$/, '')));
 			if (!stat(local_path)) {
 				writefile(local_path, '');
 			}
@@ -162,8 +157,8 @@ function update_adlist(missing_only) {
 	uci_cursor.load('mosdns');
 	let ads = ad_settings(uci_cursor);
 	if (!ads.enabled) return false;
-	let lock = '/var/lock/mosdns_ad_update.lock';
-	if (!mkdir(lock, 0700)) die('Another adlist update is already in progress.');
+	let lock = open('/var/lock/mosdns-adlist.flock', 'a');
+	if (!lock || !lock.lock('xn')) die('Another adlist update is already in progress.');
 	let tmpdir = null;
 	let changed = false;
 	try {
@@ -171,28 +166,27 @@ function update_adlist(missing_only) {
 		let sources = ads.sources;
 		let proxy = uci_cursor.get('mosdns', 'config', 'github_proxy') || '';
 		let files = [];
-		let names = {};
 		let manifest = '';
 		for (let url in sources) {
 			if (url == 'geosite.dat' || index(url, 'file://') === 0) continue;
-			let name = remote_name(url);
-			if (names[name]) die('Duplicate adlist filename: ' + name);
-			names[name] = true;
-			// First-enable preparation never changes an existing live list.
-			if (missing_only && stat('/etc/mosdns/rule/adlist/' + name)) continue;
+			let name = 'source-' + length(files);
+			let path = ad_cache_path(url);
+			// First-enable preparation never changes an existing list for this URL.
+			if (missing_only && stat(path)?.type === 'file') continue;
 			let mirror = match(url, /^https:\/\/raw\.githubusercontent\.com\//) && proxy ? proxy + '/' : '';
 			let destination = mirror + url;
 			if (!match(destination, /^https:\/\//)) die('The update proxy must use HTTPS.');
 			print('Downloading ' + destination + '\n');
 			stdout.flush();
-			checked('wget -4 -q -T 90 -O ' + shell_quote(tmpdir + '/' + name) + ' ' + shell_quote(destination));
-			push(files, name);
+			checked('timeout -k 5 100 wget -4 -q -T 90 -O ' + shell_quote(tmpdir + '/' + name) + ' ' + shell_quote(destination));
+			push(files, { name: name, path: path });
 			manifest += url + '\n';
 		}
 		mkdir('/etc/mosdns/rule/adlist', 0755);
-		for (let name in files) {
-			if (missing_only && stat('/etc/mosdns/rule/adlist/' + name)) continue;
-			atomic_copy(tmpdir + '/' + name, '/etc/mosdns/rule/adlist/' + name);
+		for (let file in files) {
+			if (missing_only && stat(file.path)?.type === 'file') continue;
+			checked('mkdir -p ' + shell_quote(replace(file.path, /\/[^/]+$/, '')));
+			atomic_copy(tmpdir + '/' + file.name, file.path);
 			changed = true;
 		}
 		if (!missing_only) {
@@ -201,13 +195,13 @@ function update_adlist(missing_only) {
 		}
 	} catch (e) {
 		if (tmpdir) exec_sys('rm -rf ' + shell_quote(tmpdir));
-		rmdir(lock);
+		lock.close();
 		// A partial multi-file publication still invalidates live cached answers.
-		if (changed && !missing_only) reload_service();
+		if (changed && !missing_only) reload_running_service();
 		die('Adlist update failed: ' + e);
 	}
 	if (tmpdir) exec_sys('rm -rf ' + shell_quote(tmpdir));
-	rmdir(lock);
+	lock.close();
 	return changed;
 }
 
@@ -233,7 +227,7 @@ function update_geodat() {
 
 	print(`Downloading ${geoip_url}.sha256sum\n`);
 	stdout.flush();
-	if (exec_sys(`wget -4 -q -T 20 -O "${tmpdir}/geoip.dat.sha256sum" ${shell_quote(geoip_url + ".sha256sum")}`).code !== 0) {
+	if (exec_sys(`timeout -k 5 130 wget -4 -q -T 20 -O "${tmpdir}/geoip.dat.sha256sum" ${shell_quote(geoip_url + ".sha256sum")}`).code !== 0) {
 		exec_sys(`rm -rf "${tmpdir}"`);
 		die("Failed to download geoip.dat.sha256sum");
 	}
@@ -254,7 +248,7 @@ function update_geodat() {
 	} else {
 		print(`Downloading ${geoip_url}\n`);
 		stdout.flush();
-		if (exec_sys(`wget -4 -q -T 120 -O "${tmpdir}/geoip.dat" ${shell_quote(geoip_url)}`).code !== 0) {
+		if (exec_sys(`timeout -k 5 130 wget -4 -q -T 120 -O "${tmpdir}/geoip.dat" ${shell_quote(geoip_url)}`).code !== 0) {
 			exec_sys(`rm -rf "${tmpdir}"`);
 			die("Failed to download geoip.dat");
 		}
@@ -272,7 +266,7 @@ function update_geodat() {
 
 	print(`Downloading ${geosite_url}.sha256sum\n`);
 	stdout.flush();
-	if (exec_sys(`wget -4 -q -T 20 -O "${tmpdir}/geosite.dat.sha256sum" ${shell_quote(geosite_url + ".sha256sum")}`).code !== 0) {
+	if (exec_sys(`timeout -k 5 130 wget -4 -q -T 20 -O "${tmpdir}/geosite.dat.sha256sum" ${shell_quote(geosite_url + ".sha256sum")}`).code !== 0) {
 		exec_sys(`rm -rf "${tmpdir}"`);
 		die("Failed to download geosite.dat.sha256sum");
 	}
@@ -293,7 +287,7 @@ function update_geodat() {
 	} else {
 		print(`Downloading ${geosite_url}\n`);
 		stdout.flush();
-		if (exec_sys(`wget -4 -q -T 120 -O "${tmpdir}/geosite.dat" ${shell_quote(geosite_url)}`).code !== 0) {
+		if (exec_sys(`timeout -k 5 130 wget -4 -q -T 120 -O "${tmpdir}/geosite.dat" ${shell_quote(geosite_url)}`).code !== 0) {
 			exec_sys(`rm -rf "${tmpdir}"`);
 			die("Failed to download geosite.dat");
 		}
@@ -453,39 +447,40 @@ switch (action) {
 	case "restore_rule_defaults_keep_groups":
 		restore_rule_defaults(true);
 		break;
-	case "default_dns":
-		interface_dns(true);
+	case "default_dns_json":
+		print(sprintf('%J\n', interface_dns(true)));
 		break;
+	case "default_dns":
 	case "interface_dns":
-		interface_dns(false);
+		print(join(' ', interface_dns(action == 'default_dns').servers) + '\n');
 		break;
 	case "get_adlist":
 		get_adlist();
 		break;
 	case "update":
-		if (!mkdir('/var/lock/mosdns_update.lock', 0700)) {
+		let update_lock = open('/var/lock/mosdns-update.flock', 'a');
+		if (!update_lock || !update_lock.lock('xn')) {
 			print("Another update is already in progress.\n");
 			exit(1);
 		}
 		try {
 			update_geodat();
 			update_adlist();
-			// Reload stages geodata before validation and publishes only after stopping.
-			reload_service();
+			// Refresh an active service without undoing an explicit stop.
+			reload_running_service();
 			print("UPDATE_FINISHED\n");
 			stdout.flush();
 		} catch (e) {
-			exec_sys('/etc/init.d/mosdns reload');
 			print("Update failed: " + e + "\n");
 			print("UPDATE_EXITED\n");
 			stdout.flush();
-			rmdir('/var/lock/mosdns_update.lock');
+			update_lock.close();
 			exit(1);
 		}
-		rmdir('/var/lock/mosdns_update.lock');
+		update_lock.close();
 		break;
 	case "update_adlist":
-		if (update_adlist()) reload_service();
+		if (update_adlist()) reload_running_service();
 		break;
 	case "v2dat_dump":
 		v2dat_dump();

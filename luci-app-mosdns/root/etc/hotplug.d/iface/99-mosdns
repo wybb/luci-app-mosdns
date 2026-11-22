@@ -1,3 +1,4 @@
 #!/bin/sh
-[ "$ACTION" = "ifup" ] || exit 0
-[ "$INTERFACE" = "wan" ] && /etc/init.d/mosdns reload
+case "$ACTION" in ifup|ifupdate|ifdown) ;; *) exit 0;; esac
+[ "$INTERFACE" = "wan" ] || exit 0
+/etc/init.d/mosdns refresh_wan </dev/null >/dev/null 2>&1 &

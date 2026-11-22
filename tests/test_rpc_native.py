@@ -7,7 +7,8 @@ import os, pathlib, shutil, subprocess, tempfile
 root = pathlib.Path(__file__).resolve().parents[1]
 binary = os.environ.get('UCODE') or shutil.which('ucode')
 if not binary:
-    raise SystemExit('Set UCODE to a native ucode interpreter to run these tests.')
+    import unittest
+    raise unittest.SkipTest('Set UCODE to a native ucode interpreter to run these tests.')
 rpc = root / 'luci-app-mosdns/root/usr/share/rpcd/ucode/luci.mosdns'
 maintenance = root / 'luci-app-mosdns/root/usr/share/mosdns/mosdns.uc'
 with tempfile.TemporaryDirectory(prefix='mosdns-rpc-') as directory:
@@ -69,32 +70,33 @@ print('Native geodata staging-isolation test passed\n');
     (d/'stage.uc').write_text(staging_test)
     subprocess.run([binary, str(d/'stage.uc')], check=True, env={**os.environ, 'MOSDNS_GEODATA_DIR':'/tmp/mosdns-stage-check'})
     updater = maintenance_source[maintenance_source.index('function update_adlist('):maintenance_source.index('function update_geodat(')]
-    remote_name = maintenance_source[maintenance_source.index('function remote_name('):maintenance_source.index('function interface_dns(')]
+    config_source = (maintenance.parent / 'v2-config.uc').read_text()
+    cache_path = config_source[config_source.index('export function ad_cache_path('):config_source.index('function integer(')].replace('export function', 'function')
     prepare_test = r'''
 let sources = ['https://one.example/existing.txt', 'https://two.example/new.txt'];
 let commands = [], copies = [], writes = 0, reloads = 0;
 function cursor() { return {load:()=>true,get:()=>''}; }
 function ad_settings(c) { return {enabled:true,sources:sources}; }
 function mkdir(path, mode) { return true; }
-function rmdir(path) { return true; }
-function stat(path) { return path == '/etc/mosdns/rule/adlist/existing.txt' ? {} : null; }
+function open(path, mode) { return {lock:()=>true, close:()=>true}; }
+function stat(path) { return path == ad_cache_path('https://one.example/existing.txt') ? {type:'file'} : null; }
 function checked(command) { push(commands, command); return command == 'mktemp -d' ? '/tmp/download-fixture' : ''; }
 function shell_quote(value) { return "'" + replace('' + value, /'/g, "'\"'\"'") + "'"; }
 function atomic_copy(source, target) { push(copies, target); }
 function exec_sys(command) { return {code:0,stdout:''}; }
 function writefile(path, data) { writes++; return length(data); }
-function reload_service() { reloads++; }
+function reload_running_service() { reloads++; }
 let stdout = {flush:()=>true};
-''' + remote_name + updater + r'''
+''' + cache_path + updater + r'''
 assert(update_adlist(true) === true, 'Missing list must be prepared');
-assert(length(copies) == 1 && copies[0] == '/etc/mosdns/rule/adlist/new.txt', 'Never replace an existing live list');
-assert(length(filter(commands, command => index(command, 'wget ') === 0)) == 1, 'Download only missing sources');
+assert(length(copies) == 1 && copies[0] == ad_cache_path('https://two.example/new.txt'), 'Never replace an existing live list');
+assert(ad_cache_path('https://two.example/existing.txt') != ad_cache_path('https://one.example/existing.txt'), 'Different URLs must not share a slot');
+assert(length(filter(commands, command => index(command, ' wget ') >= 0)) == 1, 'Download only missing sources');
 assert(writes == 0 && reloads == 0, 'No manifest write or reload during preparation');
 sources = ['https://one.example/collision.txt', 'https://two.example/collision.txt'];
-copies = []; let failed = false;
-try { update_adlist(true); } catch (e) { failed = true; }
-assert(failed && length(copies) == 0, 'Distinct URL basename collision must fail before publication');
-sources = ['http://one.example/insecure.txt']; failed = false;
+copies = [];
+assert(update_adlist(true) && length(copies) == 2 && copies[0] != copies[1], 'Same-basename lists have distinct slots');
+sources = ['http://one.example/insecure.txt']; let failed = false;
 try { update_adlist(true); } catch (e) { failed = true; }
 assert(failed, 'HTTPS is required');
 print('Native missing-only adlist preparation tests passed\n');

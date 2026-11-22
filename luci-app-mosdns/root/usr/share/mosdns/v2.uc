@@ -15,7 +15,9 @@ function shell_quote(value) {
 try {
 	let command = ARGV[0];
 	if (index(['generate', 'migrate', 'manifest'], command) < 0) fail('Usage: v2.uc generate|migrate|manifest');
+	if (stat('/tmp/.uci/mosdns')?.size) fail('Uncommitted MosDNS CLI settings exist; commit or revert them first');
 	let uci = cursor(), sections = [];
+	let committed = readfile('/etc/config/mosdns');
 	if (!uci.load('mosdns')) fail('Cannot load /etc/config/mosdns');
 	uci.foreach('mosdns', null, s => push(sections, s));
 	if (command == 'migrate') {
@@ -30,8 +32,8 @@ try {
 		let migrated = migrate(sections, { streaming_rules: has_streaming });
 		if (!migrated.changed && !sanitize) exit(0);
 		let path = '/etc/config/mosdns', backup = path + '.pre-v2', temporary = path + '.v2-new';
-		let original = readfile(path);
-		if (original == null) fail('Cannot read configuration for backup');
+		let original = committed;
+		if (original == null || readfile(path) !== original) fail('Configuration changed while preparing migration');
 		if (!stat(backup)) {
 			let staged_backup = backup + '.new';
 			if (writefile(staged_backup, original) != length(original) || !chmod(staged_backup, 0600) || !rename(staged_backup, backup)) { unlink(staged_backup); fail('Cannot create migration backup'); }
@@ -42,7 +44,7 @@ try {
 			if (sanitize) {
 				for (let i = 0; i < length(migrated.sections); i++) {
 					let s = migrated.sections[i];
-					if (s['.type'] != 'rule' || s.mode != 'blacklist' || s.blacklist_type == 'ptr') continue;
+					if (s['.type'] != 'rule' || s.mode != 'blacklist' || s.blacklist_type == 'ptr' || s.legacy_adblock == '1') continue;
 					let source = rule_path(s.rule_file, 'rule-' + s['.name'] + '.txt'), content = readfile(source);
 					if (content == null) {
 						complete = false;
@@ -80,6 +82,7 @@ try {
 			if (migrated.changed) {
 				let data = serialize(migrated.sections);
 				if (writefile(temporary, data) != length(data) || readfile(temporary) !== data || !chmod(temporary, 0600)) die('Cannot stage migration');
+				if (readfile(path) !== original || stat('/tmp/.uci/mosdns')?.size) die('Configuration changed during migration');
 				if (!rename(temporary, path)) die('Cannot publish migration');
 			}
 		} catch (e) {
@@ -95,10 +98,10 @@ try {
 		stderr.write('mosdns v2: migrated configuration; original backup: ' + backup + '; original rule files untouched\n');
 		exit(0);
 	}
-	let default_dns = [];
+	let default_dns = values(getenv('MOSDNS_INTERFACE_DNS'));
 	for (let i = 0; i < length(sections); i++) {
 		let s = sections[i];
-		if (s['.type'] == 'dns_group' && s.use_default_dns == '1') {
+		if (!length(default_dns) && s['.type'] == 'dns_group' && s.use_default_dns == '1') {
 			let p = popen('/usr/share/mosdns/mosdns.uc default_dns', 'r');
 			if (!p) fail('Cannot query interface DNS');
 			default_dns = values(p.read('all'));

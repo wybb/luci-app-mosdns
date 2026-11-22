@@ -1708,6 +1708,12 @@ msgstr "未命名组"
 msgid "Use interface DNS"
 msgstr "使用接口 DNS"
 
+msgid "Fallback DNS: %s"
+msgstr "备用 DNS：%s"
+
+msgid "Unable to read interface DNS."
+msgstr "无法读取接口 DNS。"
+
 #: luci-app-mosdns/htdocs/luci-static/resources/view/mosdns/dns_groups_v2.js:13
 msgid "Used when no routing rule returns an answer. Renaming a group does not change its rule references."
 msgstr "没有路由规则返回应答时使用此组。重命名组不会改变规则对它的引用。"
@@ -1751,3 +1757,9 @@ msgstr "将 DNS 组、路由规则和 IP 映射替换为默认配置，并立即
 
 msgid "Rules run from top to bottom. Reorder to change priority. Unmatched requests use the default DNS group."
 msgstr "规则从上到下执行，可调整顺序改变优先级。未匹配的请求使用默认 DNS 组。"
+
+msgid "Could not read custom configuration. Enter replacement text to recover."
+msgstr "无法读取自定义配置。可输入替代内容恢复。"
+
+msgid "The database update did not return a result. Check the update log."
+msgstr "数据库更新未返回结果。请检查更新日志。"

@@ -1,52 +1,83 @@
 #!/usr/bin/env ucode
 'use strict';
-// Only the first dnsmasq instance is changed. A JSON snapshot preserves option
-// absence and every server entry; never source a legacy lock as shell code.
 import { cursor } from 'uci';
-import { readfile, writefile, rename, unlink, stat, mkdir } from 'fs';
+import { readfile, writefile, rename, unlink, stat, mkdir, chmod } from 'fs';
+
 const path = '/etc/mosdns/dnsmasq-backup.json';
 const keys = ['server', 'noresolv', 'rebind_protection', 'cachesize'];
-let u = cursor();
-u.load('dhcp');
-let sid;
-u.foreach('dhcp', 'dnsmasq', s => { if (!sid) sid = s['.name']; });
+const action = ARGV[0];
 function fail(message) { die(`mosdns redirect: ${message}\n`); }
-function put(section, key, value) {
-	if (value == null) u.delete('dhcp', section, key);
-	else if (!u.set('dhcp', section, key, value)) fail(`cannot stage ${key}`);
+function same(a, b) { return sprintf('%J', a) === sprintf('%J', b); }
+function servers(value) { return type(value) == 'array' ? value : value ? [value] : []; }
+function current(section) {
+	let values = {};
+	for (let key in keys) values[key] = section[key] ?? null;
+	return values;
 }
-function commit() { if (!u.save('dhcp') || !u.commit('dhcp')) fail('cannot commit DHCP changes; backup retained'); }
-let action = ARGV[0];
-let raw = readfile(path);
-let backup = raw ? json(raw) : null;
+function fallback(values, target) {
+	// Older builds could take a backup while dnsmasq already pointed at MosDNS.
+	// If the only default upstream in the backup is the dead self-reference,
+	// restore WAN resolvers instead of restoring that loop.
+	let list = servers(values.server), safe = filter(list, s => s !== target);
+	if (length(safe) != length(list)) {
+		values.server = length(safe) ? safe : null;
+		if (!length(filter(safe, s => substr(s, 0, 1) !== '/'))) values.noresolv = '0';
+	}
+	return values;
+}
+
+let raw = readfile(path), backup = raw ? json(raw) : null;
+if (stat(path) && type(backup) != 'object') fail('invalid or unreadable DNS forwarding backup');
 if (!backup && stat('/etc/mosdns/redirect.lock'))
-	fail('Legacy redirect.lock has no recoverable original DNS server list. Restore dnsmasq DNS settings and archive that lock before migration; it was left untouched.');
-if (action == 'check') exit(0);
-if (action == 'restore') {
-	if (!backup) exit(0);
+	fail('Legacy redirect.lock has no recoverable DNS server list; review the dnsmasq settings before migration.');
+if (action == 'restore' && !backup) exit(0);
+if (action == 'check' && !backup && !stat('/tmp/.uci/dhcp')?.size) exit(0);
+if (index(['apply', 'restore', 'check'], action) < 0) fail('expected apply, restore, or check');
+if (stat('/tmp/.uci/dhcp')?.size) fail('Uncommitted DHCP settings exist; commit or revert them first.');
+
+let u = cursor(), instances = [];
+if (!u.load('dhcp')) fail('cannot load DHCP settings');
+u.foreach('dhcp', 'dnsmasq', s => { if (s.enabled !== '0' && s.port !== '0') push(instances, s); });
+let section = instances[0];
+if (backup) {
 	if (!backup.section || type(backup.values) != 'object') fail('invalid backup');
-	if (!u.get('dhcp', backup.section)) fail('original dnsmasq section is missing; backup retained');
-	for (let key in keys) put(backup.section, key, backup.values[key]);
-	commit();
-	if (!unlink(path)) fail('restored, but could not remove backup');
+	let matches = filter(instances, s => s['.name'] === backup.section &&
+		(!backup.identity || same(backup.identity, [s.domain ?? null, s.interface ?? null, s.port ?? null, s['.anonymous'] ? length(instances) : null])));
+	if (length(matches) != 1) fail('original dnsmasq instance cannot be identified; backup retained');
+	section = matches[0];
+	if (backup.applied && !same(current(section), backup.applied) && !same(current(section), backup.values))
+		fail('dnsmasq settings changed during takeover; backup retained');
+}
+if (!section) fail('no enabled DNS instance');
+if (action == 'check') exit(0);
+let sid = section['.name'];
+function put(key, value) {
+	if (value == null) u.delete('dhcp', sid, key);
+	else if (!u.set('dhcp', sid, key, value)) fail(`cannot stage ${key}`);
+}
+function commit(values) {
+	if (stat('/tmp/.uci/dhcp')?.size) fail('DHCP settings changed concurrently; backup retained');
+	let before = current(section);
+	for (let key in keys) if (!same(before[key], values[key])) put(key, values[key]);
+	if (!u.commit('dhcp')) fail('cannot commit DHCP changes; backup retained');
+}
+if (action == 'restore') {
+	let target = servers(backup.applied?.server || section.server)[0];
+	let values = backup.applied ? backup.values : (match(target || '', /^127\.0\.0\.1#[0-9]+$/) ? fallback(backup.values, target) : backup.values);
+	commit(values);
+	if (ARGV[1] !== 'keep' && !unlink(path)) fail('restored, but could not remove backup');
 	exit(0);
 }
-if (action != 'apply') fail('expected apply or restore');
+
 let port = ARGV[1];
 if (!match(port || '', /^[0-9]+$/) || +port < 1 || +port > 65535) fail('invalid DNS port');
-if (!sid) fail('no dnsmasq instance');
-if (!backup) {
-	// An old upstream redirect.lock cannot recover deleted server lists. Keep it
-	// for manual recovery; never silently overwrite its historical evidence.
-	backup = {section: sid, values: {}};
-	for (let key in keys) backup.values[key] = u.get('dhcp', sid, key);
-	mkdir('/etc/mosdns', 0755);
-	let tmp = path + '.tmp';
-	let text = sprintf('%J\n', backup);
-	if (writefile(tmp, text) != length(text) || !rename(tmp, path)) fail('could not persist backup; DHCP is unchanged');
-} else if (backup.section != sid) fail('dnsmasq section changed; restore original snapshot first');
-put(sid, 'server', [`127.0.0.1#${port}`]);
-put(sid, 'noresolv', '1');
-put(sid, 'rebind_protection', '0');
-put(sid, 'cachesize', '0');
-commit();
+let target = `127.0.0.1#${port}`;
+if (!backup) backup = { section: sid, values: fallback(current(section), target) };
+else if (!backup.applied) backup.values = fallback(backup.values, target);
+let applied = { ...backup.values, server: [target, ...filter(servers(backup.values.server), s => substr(s, 0, 1) === '/')], noresolv: '1' };
+backup.identity = [section.domain ?? null, section.interface ?? null, section.port ?? null, section['.anonymous'] ? length(instances) : null];
+backup.applied = applied;
+mkdir('/etc/mosdns', 0755);
+let tmp = path + '.tmp', text = sprintf('%J\n', backup);
+if (writefile(tmp, text) != length(text) || !chmod(tmp, 0600) || !rename(tmp, path)) fail('could not persist backup; DHCP unchanged');
+commit(applied);

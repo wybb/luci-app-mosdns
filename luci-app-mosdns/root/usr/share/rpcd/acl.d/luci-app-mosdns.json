@@ -2,41 +2,10 @@
 	"luci-app-mosdns": {
 		"description": "Grant UCI access for luci-app-mosdns",
 		"read": {
-			"file": {
-				"/etc/hosts": [
-					"read"
-				],
-				"/etc/mosdns/config_custom.yaml": [
-					"read"
-				],
-				"/etc/mosdns/rule/*": [
-					"read"
-				],
-				"/tmp/dhcp.leases": [
-					"read"
-				],
-				"/tmp/hosts/*": [
-					"read"
-				],
-				"/tmp/odhcpd.leases": [
-					"read"
-				],
-				"/var/log/*": [
-					"read"
-				],
-				"/var/mosdns/*": [
-					"read"
-				]
-			},
 			"ubus": {
-				"file": [
-					"read"
-				],
-				"service": [
-					"list"
-				],
 				"luci.mosdns": [
 					"get_history",
+					"get_interface_dns",
 					"get_leases",
 					"get_logs",
 					"get_stats",
@@ -44,6 +13,7 @@
 					"get_update_log",
 					"get_version",
 					"print_log",
+					"read_custom_config",
 					"read_rule_file",
 					"get_apply_status"
 				]

@@ -38,7 +38,7 @@ export function migrate(sections, legacy) {
 			}
 			route('rule_ddns', 'DDNS 域名', '/etc/mosdns/rule/ddnslist.txt', cn, 'auto', '5');
 			route('rule_whitelist', '白名单', '/etc/mosdns/rule/whitelist.txt', cn, cn_strategy, '0');
-			add('rule', 'rule_blocklist', { name: '黑名单', enabled: '1', mode: 'blacklist', blacklist_type: 'domain', rule_file: '/etc/mosdns/rule/blocklist.txt' });
+			add('rule', 'rule_blocklist', { name: '黑名单', enabled: '1', mode: 'blacklist', blacklist_type: 'domain', legacy_adblock: '1', rule_file: '/etc/mosdns/rule/blocklist.txt' });
 			add('rule', 'rule_adblock', { name: '广告过滤', enabled: config.adblock || '0', mode: 'builtin', builtin_type: 'adblock', ad_source: values(config.ad_source || 'geosite.dat') });
 			add('rule', 'rule_ptr', { name: 'PTR 黑名单', enabled: '1', mode: 'blacklist', blacklist_type: 'ptr', rule_file: '/etc/mosdns/rule/local-ptr.txt' });
 			route('rule_greylist', '灰名单', '/etc/mosdns/rule/greylist.txt', global, global_strategy, '0');
@@ -109,6 +109,17 @@ export function migrate(sections, legacy) {
 		delete config.response_ip_map;
 		delete config.response_ip_map_file;
 		delete config.response_ip_map_target;
+		changed = true;
+	}
+	if (config.empty_mapping_migration != '1') {
+		for (let i = 0; i < length(result); i++) {
+			let s = result[i];
+			if (s['.type'] == 'ip_map' && s.enabled != '0' && !length(values(s.ip_map_target))) {
+				s.enabled = '0';
+				push(warnings, 'Disabled legacy IP mapping without targets: ' + s['.name']);
+			}
+		}
+		config.empty_mapping_migration = '1';
 		changed = true;
 	}
 	if (config.schema_version != '2') { config.schema_version = '2'; changed = true; }
