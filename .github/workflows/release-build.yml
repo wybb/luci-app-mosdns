@@ -58,7 +58,6 @@ jobs:
         run: |
           sed -i '/golang-package/a \\tGO_PKG_DEFAULT_LDFLAGS:=-w -s -extldflags "-static"' mosdns/Makefile
           sed -i '/golang-package/a \\tGO_PKG_DEFAULT_LDFLAGS:=-w -s -extldflags "-static"' geo2txt/Makefile
-          git clone https://github.com/sbwml/v2ray-geodata
           echo "SKIP_BUILD=0" >> $GITHUB_ENV
           if [ "${{ matrix.tag }}" = "openwrt-25.12" ] && [ "${{ matrix.arch }}" = "riscv64_riscv64" ]; then
             echo "EFFECTIVE_ARCH=riscv64_generic" >> $GITHUB_ENV
@@ -82,7 +81,7 @@ jobs:
         if: ${{ env.SKIP_BUILD == '0' }}
         run: |
           dir="bin/packages/${{ env.EFFECTIVE_ARCH }}/packages_ci"
-          for package in luci-app-mosdns mosdns; do
+          for package in luci-app-mosdns mosdns v2ray-geoip v2ray-geosite; do
             find "$dir" -maxdepth 1 -type f \( -name "${package}_*.ipk" -o -name "${package}-[0-9]*.apk" \) | grep -q .
           done
           tar -zcvf "${{ env.ARCH }}.tar.gz" -C "$(dirname "$dir")" packages_ci
