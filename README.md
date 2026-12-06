@@ -52,8 +52,6 @@ plugins:
 
 ## How to build
 
-The bundled [v2ray-geodata package definitions](v2ray-geodata/Makefile) pin the default GeoSite and GeoIP (China and private networks) data to versioned Loyalsoldier releases and verify their SHA-256 hashes at build time. MosDNS can still update the data on the router after installation.
-
 - Enter in your openwrt dir
 
 - Openwrt official SnapShots
@@ -69,6 +67,7 @@ The bundled [v2ray-geodata package definitions](v2ray-geodata/Makefile) pin the 
   rm -rf feeds/packages/net/v2ray-geodata
 
   git clone https://github.com/wybb/luci-app-mosdns -b v5.2 package/mosdns
+  git clone https://github.com/sbwml/v2ray-geodata package/v2ray-geodata
   make menuconfig # choose LUCI -> Applications -> luci-app-mosdns
   make package/mosdns/luci-app-mosdns/compile V=s
   ```
@@ -81,6 +80,7 @@ The bundled [v2ray-geodata package definitions](v2ray-geodata/Makefile) pin the 
   find ./ | grep Makefile | grep mosdns | xargs rm -f
 
   git clone https://github.com/wybb/luci-app-mosdns -b v5.2 package/mosdns
+  git clone https://github.com/sbwml/v2ray-geodata package/v2ray-geodata
   make menuconfig # choose LUCI -> Applications -> luci-app-mosdns
   make package/mosdns/luci-app-mosdns/compile V=s
   ```
